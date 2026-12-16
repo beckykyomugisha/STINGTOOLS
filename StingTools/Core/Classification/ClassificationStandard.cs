@@ -22,7 +22,6 @@ namespace StingTools.Core.Classification
 
     public static class ClassificationStandard
     {
-        public const string FileRel = "_BIM_COORD/sting_classification.json";
 
         private static readonly ConcurrentDictionary<string, ClassStandard> _cache
             = new ConcurrentDictionary<string, ClassStandard>(StringComparer.OrdinalIgnoreCase);
