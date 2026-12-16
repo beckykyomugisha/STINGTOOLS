@@ -32,6 +32,18 @@ namespace StingTools.Commands.Electrical.Schematics
         private static readonly string[] KnownGasTypes =
             { "O2", "N2O", "CO2", "AIR", "VAC", "AGSS" };
 
+        // The categories MGS_GAS_TYPE_TXT is bound to (RESOLVED_BINDINGS.csv).
+        private static readonly ICollection<BuiltInCategory> MgpsCategories = new List<BuiltInCategory>
+        {
+            BuiltInCategory.OST_SpecialityEquipment,
+            BuiltInCategory.OST_MechanicalEquipment,
+            BuiltInCategory.OST_PlumbingFixtures,
+            BuiltInCategory.OST_MedicalEquipment,
+            BuiltInCategory.OST_PipeCurves,
+            BuiltInCategory.OST_PipeFitting,
+            BuiltInCategory.OST_PipeAccessory,
+        };
+
         // Legend text per gas type.
         private static readonly Dictionary<string, string> GasLegend =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -50,10 +62,12 @@ namespace StingTools.Commands.Electrical.Schematics
             if (ctx == null) { message = "No active document."; return Result.Failed; }
             var doc = ctx.Doc;
 
-            // Collect all non-type elements.
-            var allElements = new FilteredElementCollector(doc)
-                .WhereElementIsNotElementType()
-                .ToList();
+            // Only the categories MGS_GAS_TYPE_TXT is bound to (RESOLVED_BINDINGS.csv) can
+            // carry a gas type. Scanning every element of the model, as this did, cost three
+            // parameter lookups per wall, tag and view. Iterated lazily.
+            var mgpsElements = new FilteredElementCollector(doc)
+                .WherePasses(new ElementMulticategoryFilter(MgpsCategories))
+                .WhereElementIsNotElementType();
 
             // Group MGPS elements by gas type.
             var mgsByGas = new Dictionary<string, List<Element>>(StringComparer.OrdinalIgnoreCase);
@@ -70,11 +84,11 @@ namespace StingTools.Commands.Electrical.Schematics
             var tuByGas = new Dictionary<string, List<(Element el, string mark)>>(
                 StringComparer.OrdinalIgnoreCase);
 
-            foreach (var el in allElements)
+            foreach (var el in mgpsElements)
             {
                 try
                 {
-                    string gasType = el.LookupParameter("MGS_GAS_TYPE_TXT")?.AsString()?.Trim();
+                    string gasType = el.LookupParameter(ParamRegistry.MGS_GAS_TYPE)?.AsString()?.Trim();
                     if (string.IsNullOrEmpty(gasType)) continue;
 
                     gasType = gasType.ToUpperInvariant();
@@ -84,7 +98,7 @@ namespace StingTools.Commands.Electrical.Schematics
                     mgsByGas[gasType].Add(el);
 
                     // Supply source?
-                    string supplyType = el.LookupParameter("MGS_SUPPLY_TYPE_TXT")?.AsString()?.Trim();
+                    string supplyType = el.LookupParameter(ParamRegistry.MGS_SUPPLY_TYPE)?.AsString()?.Trim();
                     if (!string.IsNullOrEmpty(supplyType))
                     {
                         if (!sourcesByGas.ContainsKey(gasType))
@@ -93,7 +107,7 @@ namespace StingTools.Commands.Electrical.Schematics
                     }
 
                     // Zone valve?
-                    string zvZone = el.LookupParameter("MGS_ZV_ZONE_TXT")?.AsString()?.Trim();
+                    string zvZone = el.LookupParameter(ParamRegistry.MGS_ZV_ZONE)?.AsString()?.Trim();
                     if (!string.IsNullOrEmpty(zvZone))
                     {
                         if (!zvByGas.ContainsKey(gasType))
@@ -112,7 +126,7 @@ namespace StingTools.Commands.Electrical.Schematics
                         tuByGas[gasType].Add((el, mark));
                     }
                 }
-                catch { /* parameter not applicable — skip */ }
+                catch (Exception ex) { StingLog.Warn($"MGPSSchematic: read {el.Id}: {ex.Message}"); }
             }
 
             // Determine the ordered list of gas types present in the project.
@@ -125,9 +139,17 @@ namespace StingTools.Commands.Electrical.Schematics
                 if (!gasTypesPresent.Contains(g, StringComparer.OrdinalIgnoreCase))
                     gasTypesPresent.Add(g);
 
-            // If nothing is found, still produce a schematic with a placeholder riser.
+            // Nothing carries MGS_GAS_TYPE_TXT: there is no pipeline system to draw. This
+            // used to draw a placeholder O2 riser — a medical-gas schematic of a system
+            // the model does not have, now on a stamped sheet. Say why instead.
             if (gasTypesPresent.Count == 0)
-                gasTypesPresent.Add("O2");  // placeholder to show structure
+            {
+                PresetDialog.Show("STING MGPS Schematic",
+                    "No element carries MGS_GAS_TYPE_TXT, so there is no medical gas pipeline system to draw. " +
+                    "Place the medical-gas outlets (Placement › medical-gases pack) or set the gas type on " +
+                    "sources, zone valves and terminal units, then run this again.", ref message);
+                return Result.Cancelled;
+            }
 
             int totalTU = tuByGas.Values.SelectMany(x => x).Count();
 
@@ -135,26 +157,30 @@ namespace StingTools.Commands.Electrical.Schematics
             {
                 tx.Start();
 
-                var view = CreateDraftingView(doc, "STING - MGPS Schematic");
+                var view = StingTools.Core.Drawing.SchematicViewFactory.CreateOrReplace(doc, "STING - MGPS Schematic", out string viewError);
                 if (view == null)
                 {
-                    tx.RollBack();
-                    TaskDialog.Show("STING MGPS Schematic",
-                        "Could not create a drafting view — no Drafting ViewFamilyType found.");
+                    StingTools.Core.Electrical.ElecTx.RollBackIfOpen(tx);
+                    message = "Could not make the drafting view: " + viewError;
+                    if (!PresetDialog.Quiet) TaskDialog.Show("STING MGPS Schematic", message);
                     return Result.Failed;
                 }
 
                 DrawMGPSSchematic(doc, view, gasTypesPresent,
                     sourcesByGas, zvByGas, tuByGas);
 
-                tx.Commit();
+                StingTools.Core.Electrical.ElecTx.Commit(tx, null);
+
+                // Onto the sheet of the drawing type routing gives MG / SCHEMATIC.
+                string sheetLine = StingTools.Core.SLD.SldSheetPlacement.Place(doc,
+                    StingTools.Core.Drawing.DrawingRouteRequests.MgpsSchematic, view);
 
                 string gasList = string.Join(", ", gasTypesPresent);
-                TaskDialog.Show("STING MGPS Schematic",
+                PresetDialog.Show("STING MGPS Schematic",
                     $"MGPS schematic generated.\n\n" +
                     $"View:          {view.Name}\n" +
                     $"Gas types:     {gasList}\n" +
-                    $"Terminal units found: {totalTU}");
+                    $"Terminal units found: {totalTU}\n\n{sheetLine}", ref message);
             }
 
             return Result.Succeeded;
@@ -300,17 +326,6 @@ namespace StingTools.Commands.Electrical.Schematics
 
         // ---------------------------------------------------------------- helpers
 
-        private static ViewDrafting CreateDraftingView(Document doc, string name)
-        {
-            var vft = new FilteredElementCollector(doc)
-                .OfClass(typeof(ViewFamilyType))
-                .Cast<ViewFamilyType>()
-                .FirstOrDefault(t => t.ViewFamily == ViewFamily.Drafting);
-            if (vft == null) return null;
-            var v = ViewDrafting.Create(doc, vft.Id);
-            try { v.Name = name; } catch { }
-            return v;
-        }
 
         private static double Mm(double mm) => mm / 304.8;
 

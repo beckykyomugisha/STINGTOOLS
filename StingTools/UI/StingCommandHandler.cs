@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -209,6 +209,10 @@ namespace StingTools.UI
                     case "Placement_Learn":         RunCommand<Commands.Placement.LearnPlacementV4Command>(app); break;
                     // Phase 177 — toilet-room specific placement + BS 6465 provision check.
                     case "Placement_ToiletRoom":    RunCommand<Commands.Placement.PlaceToiletRoomCommand>(app); break;
+                    // HTM 02-01 medical gas outlets, driven by each room's MGS_GAS_REQUIREMENT_TXT.
+                    // The electrical handler also routes this tag; the main dock + Placement
+                    // Centre buttons dispatch through this handler, so it needs its own case.
+                    case "Placement_MedGasOutlets": RunCommand<Commands.Placement.MedGasOutletPlacementCommand>(app); break;
 
                     // ── Phase 139.2 — placement centre additions ──
                     case "Placement_AutoPopulateCatalogue":
@@ -726,6 +730,8 @@ namespace StingTools.UI
                     case "DrawingTypes_Renumber":      RunCommand<Commands.Drawing.DrawingRenumberCommand>(app); break;
                     case "DrawingTypes_HealTitleBlocks": RunCommand<Commands.Drawing.DrawingHealTitleBlocksCommand>(app); break;
                     case "DrawingTypes_Doctor":        RunCommand<Commands.Drawing.DrawingDoctorCommand>(app); break;
+                    // DTW-82: the automatable in-Revit drawing checks, rolled back.
+                    case "DrawingTypes_SelfTest":      RunCommand<Commands.Drawing.DrawingSelfTestCommand>(app); break;
                     // G-20 — door/window TYPE marks. Preview is a separate tag, not a
                     // flag, so the read-only path cannot be skipped by muscle memory.
                     case "TypeMark_Preview":           RunCommand<Commands.Drawing.TypeMarkPreviewCommand>(app); break;
@@ -891,6 +897,7 @@ namespace StingTools.UI
                     // ── Tag operations ──
                     case "AutoTag": RunCommand<Tags.AutoTagCommand>(app); break;
                     case "BatchTag": RunCommand<Tags.BatchTagCommand>(app); break;
+                    case "TagBehaviour": RunCommand<Tags.TagBehaviourSettingsCommand>(app); break;
                     case "TagAndCombine": RunCommand<Tags.TagAndCombineCommand>(app); break;
                     case "TagSelected": RunCommand<Organise.TagSelectedCommand>(app); break;
                     case "TagNewOnly": RunCommand<Tags.TagNewOnlyCommand>(app); break;
@@ -1625,7 +1632,11 @@ namespace StingTools.UI
                     case "DisciplineProfiles":
                     {
                         var profiles = Core.TagConfig.DisciplineProfiles;
-                        if (profiles == null || profiles.Count == 0)
+                        // TAGACC-25: keys in the raw config that are not applied — retired
+                        // settings and unknown keys — captured by the loader.
+                        var keyFindings = Core.TagConfig.DisciplineProfileKeyFindings
+                            ?? new List<Core.DisciplineProfileKeyFinding>();
+                        if ((profiles == null || profiles.Count == 0) && keyFindings.Count == 0)
                         {
                             var td = new TaskDialog("STING Discipline Profiles");
                             td.MainInstruction = "No discipline profiles configured";
@@ -1636,10 +1647,15 @@ namespace StingTools.UI
                         else
                         {
                             var sb = new System.Text.StringBuilder();
+                            profiles = profiles ?? new Dictionary<string, Core.DisciplineProfile>();
+                            var shown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                             foreach (var kvp in profiles)
                             {
+                                shown.Add(kvp.Key);
                                 sb.AppendLine($"DISC = {kvp.Key}:");
                                 var p = kvp.Value;
+                                if (p.CollisionMode.HasValue)
+                                    sb.AppendLine($"  Collision mode: {p.CollisionMode.Value} (overrides DEFAULT_COLLISION_MODE = {Core.TagConfig.DefaultCollisionMode} when no dialog asks)");
                                 if (p.AllowedSysCodes?.Count > 0)
                                     sb.AppendLine($"  Allowed SYS: {string.Join(", ", p.AllowedSysCodes)}");
                                 if (p.AllowedFuncCodes?.Count > 0)
@@ -1652,10 +1668,33 @@ namespace StingTools.UI
                                     sb.AppendLine($"  Strict validation: ON");
                                 if (p.RequiredTokens?.Count > 0)
                                     sb.AppendLine($"  Required tokens: {string.Join(", ", p.RequiredTokens)}");
+                                AppendKeyFindings(sb, keyFindings, kvp.Key);
                                 sb.AppendLine();
                             }
+                            // A profile whose JSON failed to deserialise still has its raw keys named.
+                            foreach (string disc in keyFindings.Select(f => f.Discipline)
+                                         .Where(d => !shown.Contains(d)).Distinct(StringComparer.OrdinalIgnoreCase))
+                            {
+                                sb.AppendLine($"DISC = {disc} (not loaded):");
+                                AppendKeyFindings(sb, keyFindings, disc);
+                                sb.AppendLine();
+                            }
+
+                            static void AppendKeyFindings(System.Text.StringBuilder b,
+                                List<Core.DisciplineProfileKeyFinding> all, string disc)
+                            {
+                                foreach (var f in all.Where(x => string.Equals(x.Discipline, disc, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    if (f.Kind == Core.DisciplineProfileKeyKind.Retired)
+                                        b.AppendLine($"  ⚠ Retired (TAGACC-25): {f.Key} has no effect — use {f.Replacement}");
+                                    else
+                                        b.AppendLine($"  ⚠ Unknown key, no effect: {f.Key}"
+                                            + (f.DidYouMean != null ? $" (did you mean {f.DidYouMean}?)" : ""));
+                                }
+                            }
                             var td = new TaskDialog("STING Discipline Profiles");
-                            td.MainInstruction = $"{profiles.Count} discipline profile(s) loaded";
+                            td.MainInstruction = $"{profiles.Count} discipline profile(s) loaded"
+                                + (keyFindings.Count > 0 ? $" — {keyFindings.Count} setting(s) with no effect" : "");
                             td.MainContent = sb.ToString();
                             td.Show();
                         }
@@ -2756,6 +2795,19 @@ namespace StingTools.UI
                             sb.Append(ch);
                         }
                         SetExtraParam("WorkflowPresetName", sb.ToString().Trim());
+                        RunCommand<Core.WorkflowPresetCommand>(app);
+                        break;
+                    }
+                    // Data/WORKFLOW_*.json presets on the SETUP quick-workflow combo. Their
+                    // "name" is the tag suffix verbatim; the space reconstruction above
+                    // would turn "MEPDrawingSetup" into "MEPDrawing Setup", which matches
+                    // no preset and falls through to the picker.
+                    case "RunWorkflow_MEPDrawingSetup":
+                    case "RunWorkflow_MEPDrawingProduction":
+                    case "RunWorkflow_MEPPreIssue":
+                    case "RunWorkflow_RevisionIssue":
+                    {
+                        SetExtraParam("WorkflowPresetName", tag.Substring("RunWorkflow_".Length));
                         RunCommand<Core.WorkflowPresetCommand>(app);
                         break;
                     }
@@ -4969,7 +5021,7 @@ namespace StingTools.UI
 
             // Build category list
             var categories = viewElements
-                .Select(e => e.Category?.Name)
+                .Select(e => global::StingTools.Core.ParameterHelpers.GetCategoryName(e))
                 .Where(c => !string.IsNullOrEmpty(c))
                 .Distinct()
                 .OrderBy(c => c)
@@ -4983,7 +5035,7 @@ namespace StingTools.UI
                 (paramName, category) =>
                 {
                     var filtered = category != null
-                        ? viewElements.Where(e => e.Category?.Name == category)
+                        ? viewElements.Where(e => global::StingTools.Core.ParameterHelpers.GetCategoryName(e) == category)
                         : viewElements;
 
                     var groups = new Dictionary<string, List<long>>(StringComparer.OrdinalIgnoreCase);
@@ -5021,7 +5073,7 @@ namespace StingTools.UI
                 (conditions, category) =>
                 {
                     var filtered = category != null
-                        ? viewElements.Where(e => e.Category?.Name == category)
+                        ? viewElements.Where(e => global::StingTools.Core.ParameterHelpers.GetCategoryName(e) == category)
                         : viewElements;
 
                     var matchIds = new List<long>();
@@ -6566,11 +6618,11 @@ namespace StingTools.UI
                         if (!vpOk)  { missingVp++;  miss.Add($"  {t.Id}  →  viewport type '{t.ViewportTypeName}'"); }
                     }
                 }
-                TaskDialog.Show("Drawing Types — Sync Styles",
+                TaskDialog.Show("Drawing Types — Audit Style Refs",
                     $"OK: {ok}\nMissing view templates: {missingTpl}\nMissing viewport types: {missingVp}\n\n" +
                     (miss.Count == 0 ? "All references resolved." : string.Join("\n", miss.Take(40))));
             }
-            catch (Exception ex) { StingLog.Error("DrawingTypes_SyncStyles", ex); }
+            catch (Exception ex) { StingLog.Error("DrawingTypes_AuditStyleRefs", ex); }
         }
 
         private static void DrawingTypesFromScopeBoxesInline(UIApplication app)
@@ -9061,7 +9113,7 @@ namespace StingTools.UI
                 string status = ParameterHelpers.GetString(elem, "ASS_TIEIN_STATUS_TXT");
                 string phase = ParameterHelpers.GetString(elem, ParamRegistry.STATUS);
                 string connected = ParameterHelpers.GetValueText(elem, "ASS_TIEIN_CONNECTED_BOOL") switch { "1" => "Yes", "0" => "No", var v => v };
-                string catName = elem.Category?.Name ?? "";
+                string catName = global::StingTools.Core.ParameterHelpers.GetCategoryName(elem);
                 string level = ParameterHelpers.GetString(elem, ParamRegistry.LVL);
 
                 rows.Add($"\"{tieRef}\",\"{sys}\",\"{size}\",\"{status}\",\"{phase}\",\"{connected}\",{elem.Id.Value},\"{catName}\",\"{level}\"");
@@ -9283,7 +9335,7 @@ namespace StingTools.UI
                 string bond      = ParameterHelpers.GetString(el, "ELC_LPS_BOND_TYPE_TXT");
                 string verdict   = ParameterHelpers.GetString(el, "ELC_LPS_COMPLIANCE_STATUS_TXT");
                 string standard  = "BS EN 62305 (multi-part)";
-                string catName   = el.Category?.Name ?? "";
+                string catName   = global::StingTools.Core.ParameterHelpers.GetCategoryName(el);
                 string level     = ParameterHelpers.GetString(el, ParamRegistry.LVL);
 
                 rows.Add($"\"{tag}\",\"{kind}\",\"{cls}\",\"{lpz}\",\"{ohm}\",\"{crossMm2}\",\"{material}\",\"{downN}\",\"{testDate}\",\"{bond}\",\"{verdict}\",\"{standard}\",{el.Id.Value},\"{catName}\",\"{level}\"");

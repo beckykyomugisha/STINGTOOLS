@@ -34,13 +34,20 @@ namespace StingTools.Tags
             if (ctx == null) { TaskDialog.Show("STING", "No document open."); return Result.Failed; }
             Document doc = ctx.Doc;
 
-            // Find existing config
+            // Find existing config: beside the model, else the project overlay. Save always
+            // writes beside the model (savePath); reload reads whichever is in force.
             string projectDir = Path.GetDirectoryName(doc.PathName);
-            string configPath = null;
-            if (!string.IsNullOrEmpty(projectDir))
-                configPath = Path.Combine(projectDir, "project_config.json");
+            string savePath = string.IsNullOrEmpty(projectDir) ? null : Path.Combine(projectDir, "project_config.json");
+            var located = TagConfig.LocateProjectConfig(doc);
+            string configPath = located.Path ?? savePath;
 
-            bool configExists = configPath != null && File.Exists(configPath);
+            bool configExists = located.Path != null;
+            string foundNote = configExists
+                ? $"Config file found ({located.Source}): {configPath}" +
+                  (located.Shadowed != null
+                      ? $"\nNOT in force — shadowed by the file above and different from it:\n{located.Shadowed}"
+                      : "")
+                : "No project_config.json found (beside the model or in _BIM_COORD).";
 
             TaskDialog td = new TaskDialog("Tag Configuration Editor");
             td.MainInstruction = "Tag Configuration";
@@ -53,9 +60,7 @@ namespace StingTools.Tags
                 $"Functions:     {TagConfig.FuncMap.Count} function codes\n" +
                 $"Locations:     {string.Join(", ", TagConfig.LocCodes)}\n" +
                 $"Zones:         {string.Join(", ", TagConfig.ZoneCodes)}\n\n" +
-                (configExists
-                    ? $"Config file found: {configPath}"
-                    : "No project_config.json found.");
+                foundNote;
 
             td.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
                 "View Full Configuration",
@@ -85,7 +90,7 @@ namespace StingTools.Tags
                     break;
 
                 case TaskDialogResult.CommandLink2:
-                    SaveConfig(configPath, doc);
+                    SaveConfig(savePath, doc);
                     break;
 
                 case TaskDialogResult.CommandLink3:
@@ -197,7 +202,17 @@ namespace StingTools.Tags
             double leaderMargin = TagConfig.GetConfigDouble("LEADER_CLEARANCE_MARGIN_FT", 0.5);
             report.AppendLine($"  LEADER_CLEARANCE_MARGIN_FT     : {leaderMargin:F2} ft  ({leaderMargin * 304.8:F0} mm)");
             report.AppendLine($"    Minimum distance from element centre before a leader is added.");
-            report.AppendLine($"    Edit project_config.json to change either value.");
+            report.AppendLine($"  RETAG_MOVED_ELEMENTS           : {TagConfig.RetagMovedElements}");
+            report.AppendLine($"    When true, an element moved to another level or room has LVL / LOC / ZONE");
+            report.AppendLine($"    re-derived and its tag rebuilt on the next run (SEQ kept). False treats");
+            report.AppendLine($"    tags as fixed identifiers. Default: true.");
+            report.AppendLine($"  RENUMBER_ON_OVERWRITE          : {TagConfig.RenumberOnOverwrite}");
+            report.AppendLine($"    When false, Overwrite keeps each element's sequence number where it is still");
+            report.AppendLine($"    unique. True gives every element a fresh number. Default: false.");
+            report.AppendLine($"  SEQ_LOCK_MODE                  : {TagConfig.SeqLockMode}");
+            report.AppendLine($"    Workshared models: block = no new number while another user holds the SEQ counter;");
+            report.AppendLine($"    warn = number anyway, repaired after sync; off = ignore. Default: block (Tag Rules button).");
+            report.AppendLine($"    Use the buttons below to switch these; the leader margin is edited in project_config.json.");
 
             TaskDialog full = new TaskDialog("Full Tag Configuration");
             full.MainInstruction = $"{TagConfig.DiscMap.Count} disciplines | {TagConfig.SysMap.Count} systems | {TagConfig.ProdMap.Count} products";
@@ -205,10 +220,62 @@ namespace StingTools.Tags
             full.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
                 "Toggle AUTO_CORRECT_STATUS_FROM_PHASE",
                 $"Currently: {TagConfig.AutoCorrectStatusFromPhase} — flips and saves to project_config.json");
+            full.AddCommandLink(TaskDialogCommandLinkId.CommandLink2,
+                TagConfig.RetagMovedElements
+                    ? "Keep tags fixed when elements move (RETAG_MOVED_ELEMENTS → false)"
+                    : "Update tags when elements move (RETAG_MOVED_ELEMENTS → true)",
+                $"Currently: {TagConfig.RetagMovedElements} — saves to project_config.json");
+            full.AddCommandLink(TaskDialogCommandLinkId.CommandLink3,
+                TagConfig.RenumberOnOverwrite
+                    ? "Keep sequence numbers on Overwrite (RENUMBER_ON_OVERWRITE → false)"
+                    : "Renumber on Overwrite (RENUMBER_ON_OVERWRITE → true)",
+                $"Currently: {TagConfig.RenumberOnOverwrite} — saves to project_config.json");
             full.CommonButtons = TaskDialogCommonButtons.Close;
             var fullResult = full.Show();
             if (fullResult == TaskDialogResult.CommandLink1)
                 ToggleAutoCorrectStatus(configPath);
+            else if (fullResult == TaskDialogResult.CommandLink2)
+                ToggleBoolSetting(configPath, "RETAG_MOVED_ELEMENTS",
+                    !TagConfig.RetagMovedElements, v => TagConfig.RetagMovedElements = v);
+            else if (fullResult == TaskDialogResult.CommandLink3)
+                ToggleBoolSetting(configPath, "RENUMBER_ON_OVERWRITE",
+                    !TagConfig.RenumberOnOverwrite, v => TagConfig.RenumberOnOverwrite = v);
+        }
+
+        /// <summary>
+        /// Apply a tagging behaviour switch now and persist it to project_config.json,
+        /// patching only that key (the rest of the file is left as it is).
+        /// </summary>
+        internal static bool ToggleBoolSetting(string configPath, string key, bool newValue, Action<bool> apply)
+        {
+            if (string.IsNullOrEmpty(configPath))
+            {
+                TaskDialog.Show("STING", "Save the Revit project first — config path is not set.");
+                return false;
+            }
+            try
+            {
+                Dictionary<string, object> data;
+                if (System.IO.File.Exists(configPath))
+                    data = JsonConvert.DeserializeObject<Dictionary<string, object>>(System.IO.File.ReadAllText(configPath))
+                           ?? new Dictionary<string, object>();
+                else data = new Dictionary<string, object>();
+
+                data[key] = newValue;
+                string tmpPath = configPath + ".tmp";
+                System.IO.File.WriteAllText(tmpPath, JsonConvert.SerializeObject(data, Formatting.Indented));
+                System.IO.File.Move(tmpPath, configPath, true);
+                apply(newValue);
+                StingLog.Info($"ConfigEditor: {key} → {newValue}");
+                TaskDialog.Show("Setting Saved", $"{key} = {newValue}\n\nThis setting is now active for this project.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                TaskDialog.Show("Save Failed", $"Could not update config:\n{ex.Message}");
+                StingLog.Error($"ToggleBoolSetting {key} failed", ex);
+                return false;
+            }
         }
 
         /// <summary>GAP-UI-01: Toggle AUTO_CORRECT_STATUS_FROM_PHASE and persist to project_config.json.</summary>
@@ -258,31 +325,16 @@ namespace StingTools.Tags
 
             try
             {
-                var config = new Dictionary<string, object>
+                // TAGACC-19: one writer. TagConfig.SaveToFile writes every key TagConfig owns
+                // and keeps the rest of the file (SEQ_*, folder layout, COST_*, ...). This used
+                // to build its own 13-key dictionary and write it over the whole file.
+                if (!TagConfig.SaveToFile(path))
                 {
-                    { "DISC_MAP", TagConfig.DiscMap },
-                    { "SYS_MAP", TagConfig.SysMap },
-                    { "PROD_MAP", TagConfig.ProdMap },
-                    { "FUNC_MAP", TagConfig.FuncMap },
-                    { "LOC_CODES", TagConfig.LocCodes },
-                    { "ZONE_CODES", TagConfig.ZoneCodes },
-                    { "TAG_FORMAT", new Dictionary<string, object>
-                        {
-                            { "separator", TagConfig.Separator },
-                            { "num_pad", TagConfig.NumPad },
-                            { "segment_order", TagConfig.SegmentOrder }
-                        }
-                    },
-                    // GAP-UI-01: Advanced settings — included so users can see and edit them in the JSON
-                    { "AUTO_CORRECT_STATUS_FROM_PHASE", TagConfig.AutoCorrectStatusFromPhase },
-                    // GAP-UI-02: Leader clearance margin — persisted at whatever the current config value is
-                    { "LEADER_CLEARANCE_MARGIN_FT", TagConfig.GetConfigDouble("LEADER_CLEARANCE_MARGIN_FT", 0.5) },
-                };
-
-                string json = JsonConvert.SerializeObject(config, Formatting.Indented);
-                string tmpPath = path + ".tmp";
-                File.WriteAllText(tmpPath, json);
-                File.Move(tmpPath, path, true);
+                    TaskDialog.Show("Save Failed",
+                        $"Could not save config:\n{path}\n\nIf the file is not valid JSON it was left untouched — " +
+                        "fix or move it and save again. Details are in the STING log.");
+                    return;
+                }
 
                 // GAP-6B: Reload config immediately after save so changes take effect
                 try

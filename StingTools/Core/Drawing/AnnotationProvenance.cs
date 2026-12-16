@@ -34,7 +34,10 @@ namespace StingTools.Core.Drawing
         public const string DimColumnGrid   = "Dim.ColumnGrid";
         public const string DimGridChain    = "Dim.GridChain";
         public const string DimLevelChain   = "Dim.LevelChain";
+        public const string DimMepRun       = "Dim.MepRun";
+        public const string DimMepGridDrop  = "Dim.MepGridDrop";
         public const string MatchCaption    = "MatchLine.Caption";
+        public const string DecoMatchlineFrame = "Deco.MatchlineFrame";
         public const string DrainageIl      = "Drainage.IL";
 
         private const char Sep = '|';
@@ -54,6 +57,41 @@ namespace StingTools.Core.Drawing
             return string.IsNullOrEmpty(part) ? hostUniqueId : hostUniqueId + Sep + part;
         }
 
+        private const string LinkedPrefix = "link:";
+        private const char LinkedSep = '/';
+
+        /// <summary>
+        /// DTW-102: the host part of a key for an annotation of an element in a linked
+        /// model — the link instance's UniqueId and the linked element's UniqueId. The
+        /// same element seen in the host, or through a second instance of the same link,
+        /// is a different host, so a re-run recognises exactly its own linked dimensions.
+        /// </summary>
+        public static string LinkedHost(string linkInstanceUniqueId, string linkedElementUniqueId)
+        {
+            if (string.IsNullOrWhiteSpace(linkInstanceUniqueId) || string.IsNullOrWhiteSpace(linkedElementUniqueId))
+                throw new ArgumentException("A linked provenance host needs the link instance's and the linked element's UniqueIds.");
+            foreach (var p in new[] { linkInstanceUniqueId, linkedElementUniqueId })
+                if (p.IndexOf(Sep) >= 0 || p.IndexOf(LinkedSep) >= 0)
+                    throw new ArgumentException($"Linked provenance host parts may not contain '{Sep}' or '{LinkedSep}'.");
+            return LinkedPrefix + linkInstanceUniqueId + LinkedSep + linkedElementUniqueId;
+        }
+
+        /// <summary>True when <paramref name="host"/> was built by <see cref="LinkedHost"/>.</summary>
+        public static bool IsLinkedHost(string host) => TryParseLinkedHost(host, out _, out _);
+
+        /// <summary>The link instance and linked element UniqueIds a linked host was built from.</summary>
+        public static bool TryParseLinkedHost(string host, out string linkInstanceUniqueId, out string linkedElementUniqueId)
+        {
+            linkInstanceUniqueId = linkedElementUniqueId = null;
+            if (string.IsNullOrEmpty(host) || !host.StartsWith(LinkedPrefix, StringComparison.Ordinal)) return false;
+            var rest = host.Substring(LinkedPrefix.Length);
+            int i = rest.IndexOf(LinkedSep);
+            if (i <= 0 || i >= rest.Length - 1) return false;
+            linkInstanceUniqueId = rest.Substring(0, i);
+            linkedElementUniqueId = rest.Substring(i + 1);
+            return true;
+        }
+
         /// <summary>The host UniqueId a key was built from.</summary>
         public static string HostOf(string key)
         {
@@ -62,6 +100,31 @@ namespace StingTools.Core.Drawing
             return i < 0 ? key : key.Substring(0, i);
         }
 
+        /// <summary>
+        /// Warning for a run in which some stamps could not be written; null when
+        /// every stamp landed. See <see cref="ProvenanceStampTally"/>.
+        /// </summary>
+        public static string StampFailureWarning(string pass, int attempted, int failed, string firstReason)
+        {
+            if (failed <= 0) return null;
+            var reason = string.IsNullOrWhiteSpace(firstReason) ? "no reason given" : firstReason.Trim();
+            var msg = $"{pass}: {failed} of {attempted} annotation(s) were placed but could not be provenance-stamped ({reason}). " +
+                      "The next run cannot recognise them as its own: they will not follow a moved host, and will be " +
+                      "reported as older, unstamped annotations.";
+            // Revit's refusal for a vendor-locked schema. The provenance schema is
+            // write-locked to the StingTools add-in's VendorId, so a caller running
+            // under another add-in (a test harness, Dynamo, a script host) is refused.
+            if (reason.IndexOf("not allowed to the current add-in", StringComparison.OrdinalIgnoreCase) >= 0)
+                msg += $" The provenance schema only accepts writes from an add-in whose VendorId is \"{SchemaVendorId}\".";
+            return msg;
+        }
+
+        /// <summary>
+        /// VendorId the provenance schema is write-locked to. Mirrors
+        /// StingSchemaBuilder.VendorId (Revit-bound) and the .addin manifest.
+        /// </summary>
+        public const string SchemaVendorId = "Planscape";
+
         /// <summary>The part a key was built with, or null.</summary>
         public static string PartOf(string key)
         {
@@ -69,5 +132,30 @@ namespace StingTools.Core.Drawing
             int i = key.IndexOf(Sep);
             return i < 0 ? null : key.Substring(i + 1);
         }
+    }
+
+    /// <summary>
+    /// Counts the provenance stamps a pass tried to write and how many failed, so
+    /// a failure reaches the run's warnings instead of only the log. An annotation
+    /// whose stamp failed is still placed, but the next run cannot recognise it as
+    /// its own: it cannot follow a moved host and is reported as an older,
+    /// unstamped note. Silent, that reads as a bug in the matching; it is not.
+    /// </summary>
+    public sealed class ProvenanceStampTally
+    {
+        public int Attempted { get; private set; }
+        public int Failed { get; private set; }
+        public string FirstReason { get; private set; }
+
+        public void Record(bool stamped, string reason = null)
+        {
+            Attempted++;
+            if (stamped) return;
+            Failed++;
+            if (FirstReason == null && !string.IsNullOrWhiteSpace(reason)) FirstReason = reason.Trim();
+        }
+
+        public string Warning(string pass) =>
+            AnnotationProvenance.StampFailureWarning(pass, Attempted, Failed, FirstReason);
     }
 }

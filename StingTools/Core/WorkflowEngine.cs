@@ -381,6 +381,44 @@ namespace StingTools.Core
         [ThreadStatic] private static int _presetDepth;
 
         /// <summary>
+        /// True while a workflow preset is executing on this thread. A command that
+        /// asks questions in dialogs checks this and, inside a preset, takes its
+        /// inputs from the step's "params" (<see cref="StepParam"/>) and its
+        /// defaults instead — and fails the step with a message when an input it
+        /// cannot default is missing, rather than producing nothing in silence.
+        /// </summary>
+        internal static bool IsRunningPreset => _presetDepth > 0;
+
+        // Step params travel through StingCommandHandler's extra-param store — the
+        // mechanism panels already use to hand named values to a command — under a
+        // prefix, so a step can never overwrite a panel's own key.
+        private const string StepParamPrefix = "wf.";
+
+        /// <summary>A "params" value of the step now running; "" when absent or when no step is running.</summary>
+        internal static string StepParam(string key)
+            => string.IsNullOrEmpty(key) ? "" : (UI.StingCommandHandler.GetExtraParam(StepParamPrefix + key) ?? "");
+
+        private static void PushStepParams(WorkflowStep step)
+        {
+            if (step?.Params == null) return;
+            foreach (var kv in step.Params)
+                if (!string.IsNullOrEmpty(kv.Key))
+                    UI.StingCommandHandler.SetExtraParam(StepParamPrefix + kv.Key, kv.Value ?? "");
+        }
+
+        private static void PopStepParams(WorkflowStep step)
+        {
+            if (step?.Params == null) return;
+            foreach (var kv in step.Params)
+                if (!string.IsNullOrEmpty(kv.Key))
+                    UI.StingCommandHandler.ClearExtraParam(StepParamPrefix + kv.Key);
+        }
+
+        // The message the last step's command returned. RunCommandByTag used to
+        // discard it, so a step that failed with a reason reported only "FAIL".
+        [ThreadStatic] private static string _lastStepMessage;
+
+        /// <summary>
         /// Execute a workflow preset with progress reporting and cancellation, and show
         /// the report. Nested inside another run it is unattended (see the overload).
         /// </summary>
@@ -625,6 +663,37 @@ namespace StingTools.Core
                     if (step.RequiresWorksharedModel && !doc.IsWorkshared)
                     { RecordSkip("not workshared"); continue; }
 
+                    // Element count, tagged count, open issues, project phase, weekday and
+                    // time of day. Rules in WorkflowStepGates (Revit-free, unit-tested);
+                    // this only supplies the facts, each computed on first use.
+                    {
+                        string gateSkip = null;
+                        try
+                        {
+                            gateSkip = WorkflowStepGates.SkipReason(step, new WorkflowStepGates.Facts
+                            {
+                                ElementCount = () => cachedElemCount ??= new FilteredElementCollector(doc)
+                                    .WhereElementIsNotElementType().GetElementCount(),
+                                TaggedCount = () =>
+                                {
+                                    var cs = ComplianceScan.Scan(doc);
+                                    return cs == null ? 0 : cs.TaggedComplete + cs.TaggedIncomplete;
+                                },
+                                OpenIssueCount = () => IssueStore.OpenCount(doc),
+                                ProjectPhase = () => doc.ProjectInformation == null ? ""
+                                    : ParameterHelpers.GetString(doc.ProjectInformation, ParamRegistry.ORG_PHASE),
+                                Now = DateTime.Now,
+                            });
+                        }
+                        catch (Exception gateEx)
+                        {
+                            // A gate that cannot be evaluated must not let the step run ungated.
+                            gateSkip = $"step gate could not be evaluated ({gateEx.Message})";
+                            StingLog.Warn($"WorkflowEngine gates for '{step.Label}': {gateEx.Message}");
+                        }
+                        if (gateSkip != null) { RecordSkip(gateSkip); continue; }
+                    }
+
                     if (!string.IsNullOrEmpty(step.Condition))
                     {
                         // Normalize condition to lowercase for case-insensitive matching
@@ -648,17 +717,25 @@ namespace StingTools.Core
                         {
                             if (!cachedHasStale()) { RecordSkip("no stale elements"); continue; }
                         }
-                        // Phase 39: Element count range condition (cached — count doesn't change between steps)
-                        if (step.MinElementCount.HasValue || step.MaxElementCount.HasValue)
-                        {
-                            cachedElemCount ??= new FilteredElementCollector(doc)
-                                .WhereElementIsNotElementType().GetElementCount();
-                            int elemCount = cachedElemCount.Value;
-                            if (step.MinElementCount.HasValue && elemCount < step.MinElementCount.Value)
-                            { RecordSkip($"{elemCount} elements < min {step.MinElementCount.Value}"); continue; }
-                            if (step.MaxElementCount.HasValue && elemCount > step.MaxElementCount.Value)
-                            { RecordSkip($"{elemCount} elements > max {step.MaxElementCount.Value}"); continue; }
-                        }
+                        // Drawing production routes: a project drawn by the Scope Box Planner's
+                        // area boxes, by STING:: boxes, or per level. Lets one preset carry every
+                        // route and run only the one the project uses.
+                        if (cond == "has_area_boxes" && CountScopeBoxes(doc, Drawing.ScopeBoxKind.Area) == 0)
+                        { RecordSkip("no STING-AREA:: scope boxes"); continue; }
+                        if (cond == "no_area_boxes" && CountScopeBoxes(doc, Drawing.ScopeBoxKind.Area) > 0)
+                        { RecordSkip("the project is drawn by area boxes"); continue; }
+                        if (cond == "has_sting_boxes" && CountScopeBoxes(doc, Drawing.ScopeBoxKind.DrawingType) == 0)
+                        { RecordSkip("no STING:: scope boxes"); continue; }
+                        if (cond == "no_sting_boxes" && CountScopeBoxes(doc, Drawing.ScopeBoxKind.DrawingType) > 0)
+                        { RecordSkip("the project is drawn by STING:: scope boxes"); continue; }
+                        // DTW-99: there is no "no STING:: AND no area boxes" gate for the
+                        // per-level route. DTW-95 had one, and one box of any type on any
+                        // level switched off every whole-floor plan. Per-level production now
+                        // skips only the (type, level) pairs a STING:: box produces
+                        // (PerLevelBoxCoverage), so it runs whenever area boxes are absent.
+                        // Phase 39's element count range was tested only here, so a step that
+                        // set minElementCount with no condition string ran ungated. It is now
+                        // evaluated for every step by WorkflowStepGates, above.
 
                         // Phase 47: Warning-aware workflow conditions
                         if (cond == "has_warnings")
@@ -966,7 +1043,10 @@ namespace StingTools.Core
                             }
                             try
                             {
-                                stepResult = RunCommandByTag(step.CommandTag, commandData, elements);
+                                _lastStepMessage = null;
+                                PushStepParams(step);
+                                try { stepResult = RunCommandByTag(step.CommandTag, commandData, elements); }
+                                finally { PopStepParams(step); }
                                 if (stepResult == Result.Succeeded || stepResult == Result.Cancelled) break;
                             }
                             catch (Exception retryEx)
@@ -997,6 +1077,11 @@ namespace StingTools.Core
                                          stepResult == Result.Cancelled ? "SKIP" :
                                          stepResult == Result.Failed ? "FAIL" : "WARN";
                         report.AppendLine($"  {stepNum,2}. {step.Label} — {status} ({sw.Elapsed.TotalSeconds:F1}s)");
+                        // A failed step's reason, and a passed step's result: inside a preset
+                        // commands return their result here instead of a modal dialog
+                        // (PresetDialog), so this line is where the person reads it.
+                        if (!string.IsNullOrWhiteSpace(_lastStepMessage))
+                            report.AppendLine($"       {_lastStepMessage.Trim()}");
 
                         // Phase 39: Record per-step result for audit trail
                         stepResults.Add(new WorkflowStepResult
@@ -1432,7 +1517,11 @@ namespace StingTools.Core
             }
 
             string msg = "";
-            return cmd.Execute(data, ref msg, elems);
+            var res = cmd.Execute(data, ref msg, elems);
+            _lastStepMessage = msg;
+            if (res == Result.Failed && !string.IsNullOrWhiteSpace(msg))
+                StingLog.Warn($"WorkflowEngine: '{tag}' failed — {msg}");
+            return res;
         }
 
         /// <summary>
@@ -1644,7 +1733,22 @@ namespace StingTools.Core
                 case "DrawingTypes_PresentationSetup": return new Commands.Drawing.PresentationStyleSetupCommand();
                 case "DrawingTypes_RegenerateTemplates": return new Commands.Drawing.RegeneratePackTemplatesCommand();
                 case "DrawingTypes_Doctor":            return new Commands.Drawing.DrawingDoctorCommand();
+                // DTW-82: preset-safe (no dialog when PresetDialog.Quiet); always rolls back.
+                case "DrawingTypes_SelfTest":          return new Commands.Drawing.DrawingSelfTestCommand();
                 case "DrawingTypes_SetupProduction":   return new Commands.Drawing.DrawingProductionSetupCommand();
+                // Headless production. Each of these asked its inputs in a dialog and so
+                // could only be clicked. Inside a preset they read the step's "params"
+                // (drawingTypes, levels, output, duplicateOption, packageId, mode) and
+                // default the rest — MEP plan types × every level, views and sheets —
+                // and fail the step, with a message, when an input is missing.
+                case "DrawingTypes_ProducePerLevel":       return new Commands.Drawing.ProduceViewsPerLevelCommand();
+                case "DrawingTypes_ProduceFromScopeBoxes": return new Commands.Drawing.ProduceViewsFromScopeBoxesCommand();
+                case "DrawingTypes_ProduceAndExport":      return new Commands.Drawing.DrawingProduceAndExportCommand();
+                case "DrawingTypes_Renumber":              return new Commands.Drawing.DrawingRenumberCommand();
+                case "DrawingTypes_HealTitleBlocks":       return new Commands.Drawing.DrawingHealTitleBlocksCommand();
+                // Panel schedules onto sheets. Its default mode lists the schedules still
+                // to place (PanelScheduleSheetInstance.Create is broken in Revit 2024+).
+                case "Panel_PlaceOnSheets":                return new Commands.Electrical.PanelViewScheduleCommand();
                 case "MatchLine_ValidateBundle":       return new Commands.Drawing.MatchLineValidateBundleCommand();
                 case "MatchLine_Inspect":              return new Commands.Drawing.MatchLineInspectCommand();
                 case "Symbols_CreateCompound":      return new Commands.Symbols.CreateCompoundSymbolsCommand();
@@ -1677,6 +1781,7 @@ namespace StingTools.Core
                 // Tagging
                 case "AutoTag": return new Tags.AutoTagCommand();
                 case "BatchTag": return new Tags.BatchTagCommand();
+                case "TagBehaviour": return new Tags.TagBehaviourSettingsCommand();
                 case "TagAndCombine": return new Tags.TagAndCombineCommand();
                 case "TagNewOnly": return new Tags.TagNewOnlyCommand();
                 case "TagChanged": return new Tags.TagChangedCommand();
@@ -1826,6 +1931,7 @@ namespace StingTools.Core
                 case "Plumb_TMVEngine": return new Commands.Plumbing.PlumbTMVEngineCommand();
                 case "Plumb_LegionellaReport": return new Commands.Plumbing.PlumbLegionellaReportCommand();
                 case "Plumb_DrainageSchematic": return new Commands.Plumbing.PlumbDrainageSchematicCommand();
+                case "Plumb_SupplySchematic": return new Commands.Plumbing.PlumbSupplySchematicCommand();
                 // WORKFLOW_TierConversionHandover.json
                 case "ApplyParagraphPreset": return new Tags.ApplyParagraphPresetCommand();
                 case "SetParagraphDepth": return new Tags.SetParagraphDepthCommand();
@@ -2501,8 +2607,21 @@ namespace StingTools.Core
             "has_container_gaps", "has_critical_warnings", "has_links", "has_open_issues",
             "has_overdue_issues", "has_placeholders", "has_stale",
             "has_unclassed_materials", "has_uncoded_materials", "has_untagged",
-            "has_warnings",
+            "has_warnings", "has_area_boxes", "no_area_boxes", "has_sting_boxes",
+            "no_sting_boxes",
         };
+
+        /// <summary>Scope boxes of one STING kind in the document (0 on any read failure, logged).</summary>
+        private static int CountScopeBoxes(Document doc, Drawing.ScopeBoxKind kind)
+        {
+            try
+            {
+                return new FilteredElementCollector(doc)
+                    .OfCategory(BuiltInCategory.OST_VolumeOfInterest).WhereElementIsNotElementType()
+                    .Count(e => Drawing.ScopeBoxNames.Classify(e.Name) == kind);
+            }
+            catch (Exception ex) { StingLog.Warn($"Workflow condition scope-box count: {ex.Message}"); return 0; }
+        }
 
         /// <summary>Evaluate a single named condition against the current document state.</summary>
         private static bool EvaluateSingleCondition(Document doc, string condition,
@@ -2947,7 +3066,7 @@ namespace StingTools.Core
                             new WorkflowStep { CommandTag = "EvaluateFormulas", Label = "Evaluate Formulas (199)" },
                             new WorkflowStep { CommandTag = "CreateFilters", Label = "Create View Filters (28+)" },
                             new WorkflowStep { CommandTag = "CreateWorksets", Label = "Create Worksets (35)", Condition = "workshared", Optional = true },
-                            new WorkflowStep { CommandTag = "ViewTemplates", Label = "Create View Templates (23)" },
+                            new WorkflowStep { CommandTag = "ViewTemplates", Label = "Create View Templates" },
                             new WorkflowStep { CommandTag = "CreateFillPatterns", Label = "Create Fill Patterns" },
                             new WorkflowStep { CommandTag = "CreateLineStyles", Label = "Create Line Styles" },
                             new WorkflowStep { CommandTag = "CreateObjectStyles", Label = "Create Object Styles" },
@@ -3009,7 +3128,7 @@ namespace StingTools.Core
                         {
                             new WorkflowStep { CommandTag = "BatchCreateViews", Label = "Batch Create Views" },
                             new WorkflowStep { CommandTag = "BatchCreateSheets", Label = "Batch Create Sheets" },
-                            new WorkflowStep { CommandTag = "AutoNumberSheets", Label = "Auto-Number Sheets" },
+                            new WorkflowStep { CommandTag = "AutoNumberSheets", Label = "Auto-Number Sheets", Params = new Dictionary<string, string> { ["apply"] = "true" } },
                             new WorkflowStep { CommandTag = "AutoAssignTemplates", Label = "Assign View Templates" },
                             new WorkflowStep { CommandTag = "TagSheets", Label = "Tag sheets with ISO 19650 document codes" },
                             new WorkflowStep { CommandTag = "DrawingRegister", Label = "Generate Drawing Register" },
@@ -3105,7 +3224,7 @@ namespace StingTools.Core
                             new WorkflowStep { CommandTag = "ValidateTags", Label = "3. Validate ISO 19650" },
                             new WorkflowStep { CommandTag = "TagRegisterExport", Label = "4. Export asset register CSV" },
                             new WorkflowStep { CommandTag = "COBieExport", Label = "5. COBie V2.4 export", MinCompliancePct = 60 },
-                            new WorkflowStep { CommandTag = "AutoNumberSheets", Label = "6. Auto-number sheets" },
+                            new WorkflowStep { CommandTag = "AutoNumberSheets", Label = "6. Auto-number sheets", Params = new Dictionary<string, string> { ["apply"] = "true" } },
                             new WorkflowStep { CommandTag = "DrawingRegister", Label = "7. Drawing register" },
                             new WorkflowStep { CommandTag = "CreateRevision", Label = "8. Create weekly revision" },
                         }
@@ -3338,7 +3457,7 @@ namespace StingTools.Core
                             new WorkflowStep { CommandTag = "RoomSpaceAudit", Label = "3. Room audit (dwelling areas, Part M)" },
                             new WorkflowStep { CommandTag = "ValidateTags", Label = "4. Validate tags" },
                             new WorkflowStep { CommandTag = "SheetNamingCheck", Label = "5. Sheet naming compliance" },
-                            new WorkflowStep { CommandTag = "AutoNumberSheets", Label = "6. Auto-number sheets by discipline" },
+                            new WorkflowStep { CommandTag = "AutoNumberSheets", Label = "6. Auto-number sheets by discipline", Params = new Dictionary<string, string> { ["apply"] = "true" } },
                             new WorkflowStep { CommandTag = "BOQExport", Label = "7. BOQ export" },
                             new WorkflowStep { CommandTag = "FullComplianceDashboard", Label = "8. Compliance dashboard" },
                         }

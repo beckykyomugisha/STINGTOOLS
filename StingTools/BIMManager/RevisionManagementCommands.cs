@@ -203,7 +203,7 @@ namespace StingTools.BIMManager
                                 ?? el.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM);
                             if (levelParam != null && levelParam.AsElementId() != ElementId.InvalidElementId)
                                 tokens["_LEVEL"] = doc.GetElement(levelParam.AsElementId())?.Name ?? "";
-                            tokens["_CATEGORY"] = el.Category?.Name ?? "";
+                            tokens["_CATEGORY"] = global::StingTools.Core.ParameterHelpers.GetCategoryName(el);
                             // Workset context for worksharing change tracking
                             try
                             {
@@ -358,12 +358,18 @@ namespace StingTools.BIMManager
         /// <summary>Load the most recent snapshot from disk.</summary>
         internal static Dictionary<long, Dictionary<string, string>> LoadLatestSnapshot(Document doc)
         {
-            string dir = GetRevisionDir(doc);
-            var files = Directory.GetFiles(dir, "snapshot_*.json")
-                .OrderByDescending(f => File.GetLastWriteTime(f))
-                .ToList();
+            var files = ListSnapshotFilesNewestFirst(doc);
             if (files.Count == 0) return null;
             return LoadSnapshotFile(files[0]);
+        }
+
+        /// <summary>Saved tag snapshot files, newest first.</summary>
+        internal static List<string> ListSnapshotFilesNewestFirst(Document doc)
+        {
+            string dir = GetRevisionDir(doc);
+            return Directory.GetFiles(dir, "snapshot_*.json")
+                .OrderByDescending(f => File.GetLastWriteTime(f))
+                .ToList();
         }
 
         internal static Dictionary<long, Dictionary<string, string>> LoadSnapshotFile(string path)
@@ -788,14 +794,14 @@ namespace StingTools.BIMManager
 
                     tx.Commit();
 
-                    TaskDialog.Show("StingTools Revision",
+                    PresetDialog.Show("StingTools Revision",
                         $"Revision created successfully.\n\n" +
                         $"Number: {prefix}" + (seqAssigned ? "  (native ISO numbering)" : "") + "\n" +
                         $"Description: {rev.Description}\n" +
                         $"Date: {rev.RevisionDate}\n" +
                         $"Issued by: {issuedBy}\n\n" +
                         $"Tag snapshot saved ({snapshot.Count} elements tracked).\n" +
-                        "Use 'Revision Compare' after changes to see what was modified.");
+                        "Use 'Revision Compare' after changes to see what was modified.", ref message);
                 }
 
                 RevisionEngine.SaveSnapshot(doc, snapshot, $"pre_rev_{prefix}");
@@ -1122,27 +1128,6 @@ namespace StingTools.BIMManager
                 var doc = _ctx.Doc;
                 var view = doc.ActiveView;
 
-                // Load previous snapshot
-                var prevSnapshot = RevisionEngine.LoadLatestSnapshot(doc);
-                if (prevSnapshot == null)
-                {
-                    TaskDialog.Show("StingTools Auto Revision Cloud",
-                        "No previous tag snapshot found.\n\n" +
-                        "Use 'Create Revision' first to take a baseline snapshot.");
-                    return Result.Succeeded;
-                }
-
-                // Take current snapshot
-                var currentSnapshot = RevisionEngine.TakeTagSnapshot(doc);
-                var changes = RevisionEngine.CompareSnapshots(prevSnapshot, currentSnapshot);
-
-                if (changes.Count == 0)
-                {
-                    TaskDialog.Show("StingTools Auto Revision Cloud",
-                        "No tag changes detected since last snapshot.");
-                    return Result.Succeeded;
-                }
-
                 // Get the latest revision to associate clouds with
                 var latestRevision = new FilteredElementCollector(doc)
                     .OfClass(typeof(Revision))
@@ -1152,8 +1137,47 @@ namespace StingTools.BIMManager
 
                 if (latestRevision == null)
                 {
-                    TaskDialog.Show("StingTools Auto Revision Cloud",
-                        "No revisions exist. Create a revision first.");
+                    PresetDialog.Show("StingTools Auto Revision Cloud",
+                        "No revisions exist. Create a revision first.", ref message);
+                    return Result.Succeeded;
+                }
+                string latestRevNum = "";
+                try { latestRevNum = latestRevision.RevisionNumber ?? ""; }
+                catch (Exception rnEx) { StingLog.Warn($"AutoRevisionCloud revision number read: {rnEx.Message}"); }
+
+                // Pick the baseline snapshot. Standalone ("latest", the default) it is
+                // the newest snapshot — normally the one Create Revision took when this
+                // revision was opened. The RevisionIssue preset runs Create Revision
+                // immediately before this step and passes baseline = "previous", so
+                // the new revision's own (identical) snapshot is skipped and the
+                // previous revision's baseline is used — see RevisionSnapshotBaseline.
+                var snapshotFiles = RevisionEngine.ListSnapshotFilesNewestFirst(doc);
+                int baseIdx = RevisionSnapshotBaseline.Pick(snapshotFiles,
+                    WorkflowEngine.StepParam("baseline"), latestRevNum, out string baseReason);
+                if (baseIdx < 0 && baseReason.StartsWith("unknown baseline", StringComparison.Ordinal))
+                {
+                    // A mistyped step param is an error, never a silent "no changes".
+                    message = $"Auto Revision Cloud: {baseReason}.";
+                    StingLog.Warn(message);
+                    return Result.Failed;
+                }
+                if (baseIdx < 0)
+                {
+                    PresetDialog.Show("StingTools Auto Revision Cloud",
+                        $"No baseline to compare against: {baseReason}.", ref message);
+                    return Result.Succeeded;
+                }
+                StingLog.Info($"AutoRevisionCloud baseline: {baseReason}");
+                var prevSnapshot = RevisionEngine.LoadSnapshotFile(snapshotFiles[baseIdx]);
+
+                // Take current snapshot
+                var currentSnapshot = RevisionEngine.TakeTagSnapshot(doc);
+                var changes = RevisionEngine.CompareSnapshots(prevSnapshot, currentSnapshot);
+
+                if (changes.Count == 0)
+                {
+                    PresetDialog.Show("StingTools Auto Revision Cloud",
+                        $"No tag changes detected against the baseline — {baseReason}.", ref message);
                     return Result.Succeeded;
                 }
 
@@ -1227,11 +1251,11 @@ namespace StingTools.BIMManager
                 }
 
                 string narrative = RevisionEngine.BuildChangeNarrative(changes);
-                TaskDialog.Show("StingTools Auto Revision Cloud",
+                PresetDialog.Show("StingTools Auto Revision Cloud",
                     $"Revision clouds created for changed elements.\n\n" +
                     $"Clouds created: {cloudsCreated}\n" +
                     $"Skipped (not visible): {cloudsSkipped}\n\n" +
-                    narrative);
+                    narrative, ref message);
 
                 StingLog.Info($"Auto revision clouds: {cloudsCreated} created, {cloudsSkipped} skipped");
                 return Result.Succeeded;
@@ -1293,10 +1317,10 @@ namespace StingTools.BIMManager
                 string path = OutputLocationHelper.GetRoutedTimestampedPath(doc, "Revision", "STING_Revision_Schedule", ".csv");
                 File.WriteAllText(path, sb.ToString());
 
-                TaskDialog.Show("StingTools Revision Schedule",
+                PresetDialog.Show("StingTools Revision Schedule",
                     $"Revision schedule exported.\n\n" +
                     $"Revisions: {revisions.Count}\n" +
-                    $"File: {path}");
+                    $"File: {path}", ref message);
                 StingLog.Info($"Revision schedule exported: {revisions.Count} revisions → {path}");
                 return Result.Succeeded;
             }
@@ -1512,6 +1536,9 @@ namespace StingTools.BIMManager
 
                 if (revisions.Count == 0)
                 {
+                    // In a preset this is a failure with a reason: the chain asked to
+                    // issue a revision and there is none to issue.
+                    if (PresetDialog.Quiet) { message = "No un-issued revision to issue."; return Result.Failed; }
                     TaskDialog.Show("StingTools Issue Sheets", "No un-issued revisions found.");
                     return Result.Succeeded;
                 }
@@ -1534,23 +1561,32 @@ namespace StingTools.BIMManager
                     .Where(c => c.RevisionId == targetRev.Id)
                     .ToList();
 
+                // A cloud lives either in a view placed on a sheet (OwnerViewId = that
+                // view) or directly on the sheet (OwnerViewId = the sheet). The second
+                // case used to be missed, and the plan then fell back to every
+                // STING-stamped sheet. Map view → sheet(s) once (a legend can sit on
+                // several sheets) instead of walking every viewport per cloud.
+                var sheetIds = new HashSet<ElementId>(sheets.Select(s => s.Id));
+                var sheetsByView = new Dictionary<ElementId, List<ElementId>>();
+                foreach (var sheet in sheets)
+                {
+                    foreach (ElementId vpId in sheet.GetAllViewports())
+                    {
+                        if (!(doc.GetElement(vpId) is Viewport vp)) continue;
+                        if (!sheetsByView.TryGetValue(vp.ViewId, out var list))
+                            sheetsByView[vp.ViewId] = list = new List<ElementId>();
+                        list.Add(sheet.Id);
+                    }
+                }
+
                 var sheetsWithClouds = new HashSet<ElementId>();
                 foreach (var cloud in clouds)
                 {
-                    if (cloud.OwnerViewId != ElementId.InvalidElementId)
-                    {
-                        // Find which sheet this view is on
-                        foreach (var sheet in sheets)
-                        {
-                            var vpIds = sheet.GetAllViewports();
-                            foreach (ElementId vpId in vpIds)
-                            {
-                                var vp = doc.GetElement(vpId) as Viewport;
-                                if (vp != null && vp.ViewId == cloud.OwnerViewId)
-                                    sheetsWithClouds.Add(sheet.Id);
-                            }
-                        }
-                    }
+                    var owner = cloud.OwnerViewId;
+                    if (owner == null || owner == ElementId.InvalidElementId) continue;
+                    if (sheetIds.Contains(owner)) { sheetsWithClouds.Add(owner); continue; }
+                    if (sheetsByView.TryGetValue(owner, out var onSheets))
+                        foreach (var sid in onSheets) sheetsWithClouds.Add(sid);
                 }
 
                 // BCC inline form: "IssueSheetsForRevision|A-001,A-100|2026-07-19|S1"
@@ -1581,10 +1617,53 @@ namespace StingTools.BIMManager
                 }
                 catch (Exception pEx) { StingLog.Warn($"IssueSheets param parse: {pEx.Message}"); }
 
-                var targetSheetIds = new HashSet<ElementId>(sheetsWithClouds);
-                foreach (var sheet in sheets)
-                    if (pickedNumbers.Contains(sheet.SheetNumber ?? ""))
-                        targetSheetIds.Add(sheet.Id);
+                // Decide the sheets once (RevisionIssueTargets). A first issue of
+                // freshly produced STING sheets has no clouds; it used to add the
+                // revision to nothing and still mark it Issued, which locks it.
+                var plan = RevisionIssueTargets.Plan(
+                    sheets.Where(s => sheetsWithClouds.Contains(s.Id)).Select(s => s.SheetNumber),
+                    sheets.Where(s => pickedNumbers.Contains(s.SheetNumber ?? "")).Select(s => s.SheetNumber),
+                    WorkflowEngine.StepParam("sheets"),
+                    sheets.Where(s => !string.IsNullOrEmpty(Core.Drawing.DrawingTypeStamper.Read(s))).Select(s => s.SheetNumber),
+                    sheets.Select(s => s.SheetNumber),
+                    PresetDialog.Quiet);
+
+                if (plan.Unknown.Count > 0)
+                    StingLog.Warn($"IssueSheets: step names sheet(s) not in the model: {string.Join(", ", plan.Unknown)}");
+
+                if (plan.NeedsConfirmation)
+                {
+                    var ask = new TaskDialog("StingTools Issue Sheets")
+                    {
+                        MainInstruction = $"Issue revision {revNum} to the STING-produced sheets?",
+                        MainContent = $"No sheet carries a revision cloud for {revNum} and none was picked.\n\n" +
+                            $"{plan.SheetNumbers.Count} sheet(s) carry a STING drawing-type stamp:\n" +
+                            string.Join(", ", plan.SheetNumbers.Take(30)) +
+                            (plan.SheetNumbers.Count > 30 ? $" … (+{plan.SheetNumbers.Count - 30})" : "") +
+                            "\n\nYes adds the revision to them and marks it Issued. No leaves the revision un-issued.",
+                        CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No,
+                        DefaultButton = TaskDialogResult.No
+                    };
+                    if (ask.Show() != TaskDialogResult.Yes)
+                    {
+                        StingLog.Info($"IssueSheets: user declined issuing {revNum} to {plan.SheetNumbers.Count} stamped sheet(s); revision left un-issued");
+                        return Result.Cancelled;
+                    }
+                }
+
+                if (plan.IsEmpty)
+                {
+                    message = $"Revision {revNum} not issued: {plan.Reason}.";
+                    StingLog.Warn($"IssueSheets: {message}");
+                    if (!PresetDialog.Quiet)
+                        TaskDialog.Show("StingTools Issue Sheets", message +
+                            "\n\nCloud the changes, tick sheets in the BCC Issue Sheets form, or produce the sheets with STING first.");
+                    return Result.Failed;
+                }
+
+                var planNumbers = new HashSet<string>(plan.SheetNumbers, StringComparer.OrdinalIgnoreCase);
+                var targetSheetIds = new HashSet<ElementId>(
+                    sheets.Where(s => planNumbers.Contains(s.SheetNumber ?? "")).Select(s => s.Id));
 
                 int sheetsIssued = 0;
                 using (var tx = new Transaction(doc, "STING Issue Sheets for Revision"))
@@ -1632,7 +1711,18 @@ namespace StingTools.BIMManager
                     // Mark revision as issued
                     targetRev.Issued = true;
 
-                    tx.Commit();
+                    // Count only what Revit kept. A commit that fails or is rolled
+                    // back by a failure handler leaves the sheets and the revision
+                    // untouched, so reporting "N sheets issued" would be false.
+                    var status = tx.Commit();
+                    if (status != TransactionStatus.Committed)
+                    {
+                        message = $"Revision {revNum} not issued: the transaction ended {status} " +
+                            "(Revit rolled it back — see the warnings it reported).";
+                        StingLog.Warn($"IssueSheets: {message}");
+                        if (!PresetDialog.Quiet) TaskDialog.Show("StingTools Issue Sheets", message);
+                        return Result.Failed;
+                    }
                 }
 
                 // Refresh title blocks at the exact moment sheets are issued, so
@@ -1717,13 +1807,14 @@ namespace StingTools.BIMManager
 
                 BIMCoordinationCenterCommand.RefreshBccIfOpen(doc);
 
-                TaskDialog.Show("StingTools Issue Sheets",
+                PresetDialog.Show("StingTools Issue Sheets",
                     $"Revision {revNum} issued.\n\n" +
                     $"Sheets picked in BCC form: {pickedNumbers.Count}\n" +
                     $"Sheets with revision clouds: {sheetsWithClouds.Count}\n" +
-                    $"Sheets updated: {sheetsIssued}\n" +
+                    (plan.Source == RevisionIssueSource.CloudsOrPicks ? "" : $"Sheets chosen: {plan.Reason}\n") +
+                    $"Sheets carrying the revision: {targetSheetIds.Count} ({sheetsIssued} newly added)\n" +
                     $"Revision marked as Issued: Yes\n" +
-                    syncLine + nextRevLine);
+                    syncLine + nextRevLine, ref message);
 
                 StingLog.Info($"Revision {revNum} issued to {sheetsIssued} sheets");
 

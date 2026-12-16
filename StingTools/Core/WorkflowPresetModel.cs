@@ -99,6 +99,33 @@ namespace StingTools.Core
         [JsonProperty("maxElementCount")]
         public int? MaxElementCount { get; set; }
 
+        /// <summary>Skip unless at least this many elements carry a tag (complete or not).
+        /// Evaluated by WorkflowStepGates.</summary>
+        [JsonProperty("requiresMinElements")]
+        public int? RequiresMinElements { get; set; }
+
+        /// <summary>Skip unless the project has at least this many open issues.</summary>
+        [JsonProperty("requiresIssueCount")]
+        public int? RequiresIssueCount { get; set; }
+
+        /// <summary>Skip unless PRJ_ORG_PHASE_TXT is one of these codes ("DE" or "DE,CO").
+        /// A project with no phase set skips the step.</summary>
+        [JsonProperty("requiresPhase")]
+        public string RequiresPhase { get; set; }
+
+        /// <summary>Run only on these days ("Mon,Fri" or "Monday"). An unreadable day skips.</summary>
+        [JsonProperty("onWeekday")]
+        public string OnWeekday { get; set; }
+
+        /// <summary>Run only at or after this local time, 24-hour "HH:mm".</summary>
+        [JsonProperty("afterTime")]
+        public string AfterTime { get; set; }
+
+        /// <summary>Run only before this local time, 24-hour "HH:mm". With afterTime later
+        /// than beforeTime the window runs overnight (afterTime 22:00, beforeTime 06:00).</summary>
+        [JsonProperty("beforeTime")]
+        public string BeforeTime { get; set; }
+
         /// <summary>Phase 39: Timeout in seconds for this step (default 300 = 5 min).</summary>
         [JsonProperty("timeoutSeconds")]
         public int TimeoutSeconds { get; set; } = 300;
@@ -130,5 +157,17 @@ namespace StingTools.Core
         /// <summary>Phase 69: Minimum data drop level required (1-4). Skip if current DD is below.</summary>
         [JsonProperty("minDataDrop")]
         public int? MinDataDrop { get; set; }
+
+        /// <summary>
+        /// Named inputs for a command that would otherwise ask for them in a dialog —
+        /// e.g. {"drawingTypes": "elec-power-A1-1to100,mep-hvac-duct-A1-1to100",
+        /// "output": "Views and sheets"}. The engine hands them to the step through
+        /// StingCommandHandler's extra-param store for the step's duration only (see
+        /// WorkflowEngine.StepParam); a command reads them only when
+        /// WorkflowEngine.IsRunningPreset. Keys a command does not read are ignored
+        /// by it, so a command that takes inputs lists them in its own header.
+        /// </summary>
+        [JsonProperty("params")]
+        public Dictionary<string, string> Params { get; set; }
     }
 }

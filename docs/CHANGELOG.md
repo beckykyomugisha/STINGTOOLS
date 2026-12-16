@@ -2,6 +2,662 @@
 
 Phase-by-phase history of completed work on the StingTools plugin, Planscape Server, and Planscape Mobile. See [`../CLAUDE.md`](../CLAUDE.md) for current architecture and [`ROADMAP.md`](ROADMAP.md) for open gaps.
 
+#### Completed (ELEC-27 to ELEC-31 closed + follow-up sweep, 2026-10-04)
+
+Branch `claude/electrical-defect-review-ea67f1`. Builds 0/0 against Revit **2025, 2026 and 2027**; Tags 5,763/5,763. **Not run in Revit.**
+
+- **ELEC-29 — Revit 2026 / 2027 builds.** 2026 renamed `UNIFORMAT_*` → `ASSEMBLY_*`, `OMNICLASS_*` → `CLASSIFICATION_*` and a Rebar argument; 2027 removed `Curve.Intersect(out …)`, `Zone.Volume`, `ANALYTICAL_HEAT_TRANSFER_COEFFICIENT` and ships a .NET 10 API. `Core/BipCompat` (by-name resolution), `Core/CurveCompat`, version symbols and a `net10.0-windows` target for 2027 in `StingTools.csproj`. The .NET 10 analyzers also caught an inexact `FileStream.Read` in the project-log tail (fixed).
+- **ELEC-28 — rollbacks.** All 84 remaining electrical commits go through `ElecTx.Commit`, which throws on a rollback so no success count is printed; batch annotators count a rolled-back item as failed. Conduit auto-route no longer reports junction boxes / penetrations that were undone, and now saves the junction-box ids it adds to the cable manifest (they were never saved).
+- **ELEC-27 — kW is true power.** Board connected load is the sum of the fed circuits' true power, not apparent power under a kW name. Batch Panel Schedules also stopped writing the schedule view name as the board designation.
+- **ELEC-30 — numbers in text.** `Core/NumberText` behind `GetDouble` and the electrical parsers: `"2,5"` is 2.5 (was 25); thousands groups unchanged.
+- **ELEC-31 — stale panel rows.** PNLS Save, SLD Zoom and Open Schedule refuse rows read from another model (Save could write location / manufacturer onto an unrelated element).
+- **Sweep:** Circuit View Filter built a Panel-Name rule from type names (matched nothing, reported N); the ElecCalc seed export wrote type names as circuit panels; the cable-schedule SKU varied with the machine culture.
+- Logged: ELEC-32 (≈838 unchecked commits outside electrical); a 2027 deploy needs its own build output and manifest.
+- Tests: `RevitVersionCompatTests`, `NumberTextTests`, `PanelConnectedLoadTests`, ELEC-28 / ELEC-31 / sweep guards in `ElecWriteReportTests`, `ElecResultScopeTests`, `ElectricalGlueRegressionTests` — each red against the code before its fix.
+
+#### Completed (Electrical defect review — 7 rounds, 2026-10-04)
+
+Review of the electrical module (everything since PR #976 / #977, branch `claude/electrical-defect-review-ea67f1`), seven rounds: correctness, silent failure, integration, Revit version / fragility, cross-document state (×2), and a review of the round fixes themselves. Build 0/0 (Revit 2025); Tags 5,687+ / Routing 80 / Mep 87 green. **Not run in Revit.**
+
+- **AIC tier below the fault (safety).** `FaultCurrentEngine.NextAicTierKa` returned the LARGEST tier when fault × 1.10 exceeded every tier — a 120 kA board was stamped "100 kA required" — and the raw fault level when no tiers loaded. `Core/Electrical/AicTier` returns 0 = no standard tier; the AIC stamp writes nothing for such a board and lists it; the panel grid shows "none" and the snapshot `NO_AIC_TIER` (was `OK`). `STING_AIC_TIERS.json` `safetyMarginPct` is now read (it was ignored; 10 % was hard-coded).
+- **Rolled-back transactions reported as written.** Circuit check, fault / AIC stamp, param sync, feeder sizing, cable sizing apply, VD recalc, panel Excel import, template build, batch schedules, phase balance and the Amtech / EasyPower / Trimble importers printed write counts without reading `Commit()`. They now report ROLLED BACK with 0 kept (`Core/Electrical/ElecWriteReport`) and return Failed. 77 other sites remain — ROADMAP ELEC-28.
+- **Boards identified by family type name.** Feeder sizing stamped every feeder to boards of one type onto the first of them; the SLD labelled all such boards alike; the load-demand audit never found a board; the circuit wizard and Add Spare / Move Circuit listed type names and took the first match. Boards are now found by element id or Panel Name (`BoardNames.Of`), and pickers use `BoardNaming.UniqueLabels` (id appended on a collision).
+- **Electrical Param Sync** wrote the type name into `ELC_PNL_NAME`, `"230V"` into a NUMBER (refused every time) and counted every board as synced; Batch Panel Schedules handed NUMBER targets `"100 A"`. Fixed; refusals listed.
+- **Locale.** 25 electrical writes formatted numbers with the machine culture ("2,5" on a comma-decimal Windows), which `GetDouble` reads as 25 mm²; the BS 7671 audit parsed sizes with the current culture (a 25 mm² misread passes a failing Zs). All invariant; sizes read through `WireSizeParser`. Plugin-wide `GetDouble` — ROADMAP ELEC-30.
+- **Cross-document caches.** Fault Current / Feeder / Arc Flash results and the conduit-fill / emergency / LPD grid rows are static and keyed by element id; a study on one model was applied to another (a detached copy keeps the ids). Each cache records `ElecResultScope.Key(path, title)`; consumers refuse or hide another model's results.
+- Smaller: feeder sizing counted unbound writes as stamped and dropped unfound boards silently; Panel Audit printed "templates out of date: 0" with no spec loaded; an uncalled `CpcAdiabatic` with k values that contradict BS 7671 Table 54.3 was removed.
+- Measured, not changed: the plugin does not compile against Revit 2026 (8 non-electrical errors) and cannot target 2027 (.NET 10) — ROADMAP ELEC-29. kVA written under a kW parameter name — ELEC-27.
+- Tests: `AicTierTests`, `ElecWriteReportTests`, `ElecResultScopeTests`, `BoardUniqueLabelTests`, `ElectricalGlueRegressionTests` (source guards for the Revit-bound glue). Each was shown red against the code before its fix.
+
+#### Completed (TAGACC-27 Batch Tag refuses at once when no token parameter is bound, 2026-10-04)
+
+- Found on the live KUT build: Batch Tag on `Kampala Uganda - Interior_v26_detached.rvt`, a model Load Shared Parameters had never run on, spent 99 s and reported *Tagged 0 of 3,121*, a NOT WRITTEN block per category and token, and 100 "malformed tag '-------'" warnings. The cause was one line at the bottom of the report.
+- `BatchTagCommand.ProbeTokenBindings` checks one element per category for every token parameter, before the mode picker. `Core/TokenBindingPreflight` decides: no category can hold a tag → refused in one dialog ("run Load Shared Parameters on THIS model"); some categories cannot → named, largest first, in the picker status line and the log; nothing probed → the run is not blocked on the pre-flight's own lack of information.
+- Tests: `TokenBindingPreflightTests` (6). The wiring test fails against the previous `BatchTagCommand.cs` and passes with the change. Build 0/0. **Not run in Revit** — check: open a model without STING parameters and run Batch Tag; expect the refusal dialog within a second.
+
+#### Completed (TAGFAM-9 measured in Revit 2025: 163 → 36 parameters per door tag, 2026-10-01)
+
+- `tools/pyrevit/headless/time_add_shared_params.py` on main `6710ad2c1` (TAGFAM-9 merged), headless Revit 2025:
+  `GetAllFamilyParams` for `STING - Door Tag` now returns **36** parameters (was 163), and `AddSharedParameters`
+  built them in **71.9 s** end to end (124 s for 163 on the morning baseline).
+- **The seconds are not a clean figure.** The machine was under load during this run: the same lookup took
+  0.19 s (0.03 s in the morning), and a repeated profile of the same 36 parameters as INSTANCE took 37.2 s and
+  then 72.8 s, with each later family in the session slower. So the earlier ~28 s estimate is neither confirmed
+  nor refuted, and whether TYPE parameters (#1047 made 22 of the 36 TYPE) add more slowly than INSTANCE ones
+  could not be separated from that noise. What is measured is the count: 78 % fewer `AddParameter` calls,
+  which is where all the time goes (TAGFAM-6). Re-time on a quiet machine before quoting a per-family figure.
+
+#### Completed (TAGFAM-10 Specialty Equipment tag families renamed to their declared names, 2026-10-01)
+
+- Same fault as TAGFAM-7, found by its gate: the healthcare variant suffixes `Specialty Equipment Tag Asset`
+  and `… Tag General` already contain "Tag", so the generic `{prefix} - {suffix} Tag` built
+  `STING - Specialty Equipment Tag Asset Tag` / `… General Tag`, while the GEN and MEP tag configs (#35/#36,
+  #60/#61) and `LABEL_DEFINITIONS.json` declare them without the last " Tag". Both suffixes are now mapped in
+  `VariantSuffixToCsvName`; the tuples are unchanged, so the label-definitions audit is unaffected.
+- The two `.rfa` files in `Data/TagFamilies` were `git mv`ed to the declared names; the manifest `familyFile`
+  entries follow (ids and checksums unchanged — `restamp_content_manifest.py` reports 210/210 match).
+- Both old names were added to `TagFamilyNameAliases.LegacyFamilyNames`. Existing projects are migrated by
+  **in-place rename on next load**: Load Tag Families already renames from that table; Create Tag Families now
+  runs the rename over the healthcare variants as well as the tie-ins. Placed tags are kept, no second family
+  is loaded, nothing is deleted; both names present is reported and left.
+- Gate: `TagFamilyNameGateTests.KnownNameDisagreements` is now empty. RED with the aliases added and the
+  exceptions removed (4 failing: legacy names shipped, alias targets not generated, creator names differing
+  from their declarations, and a tier-map assertion that assumed every canonical name has a family plan —
+  corrected to compare legacy and canonical resolution with the category supplied); GREEN after.
+  Tags suite 5,543 passed; plugin build 0/0.
+- **Not run in Revit.**
+
+#### Completed (TAGFAM-9 style switches opt-in: new tag families carry TAG_STYLE_CODE_TXT, not 128 switches, 2026-10-01)
+
+Verified by build (0 errors / 0 warnings) and unit tests only. **Not run in Revit**, and the new build time
+has **not been re-measured**.
+
+- **Evidence.** In Revit 2025 `FamilyManager.AddParameter` costs ~0.78 s per parameter (TAGFAM-6). A door
+  tag received 163 parameters, 128 of them the `TAG_{2|2.5|3|3.5}{NOM|BOLD|ITALIC|BOLDITALIC}_{colour}_BOOL`
+  style switches, and took ~124 s. The headless audit of all 211 shipped tag families
+  (`tools/pyrevit/headless/audit_style_switches.py`) found the switches on all 211 and **zero** associated
+  with any family element: they changed nothing a tag shows.
+- **Decision (owner's architect).** New builds stop adding the switches by default. A family's style is its
+  type plus the existing `TAG_STYLE_CODE_TXT` (`ParamRegistry.TAG_STYLE_CODE`, TEXT in `MR_PARAMETERS.txt`).
+  `tag_style_catalogue.json` gains `"family_style_switches": []` — style codes (`"2.5BOLD_BLUE"`, or `"*"`
+  for all 128) whose switches are still added. Existing families and projects are untouched; nothing removes
+  a switch.
+- **One composer.** `Core/TagStyleFamilyParams.cs` (Revit-free) parses the field, validates each entry as a
+  size × style × colour code (invalid ones are logged and named, never silently dropped) and composes the
+  style list. `TagStyleCatalogue.FamilyStyleSwitchParams` exposes it; `TagFamilyConfig.StyleParams` is now
+  `TAG_STYLE_CODE_TXT` + the opted-in switches + the box / leader / scale / depth parameters, and every
+  creator path reads it: Create Tag Families, declared families, Migrate Tag Families, Propagate Universal,
+  Family Parameter Creator.
+- **Writers.** `TagTypeVariantWriter`, `TagStyleEngine.ApplyTagStyle` (the Apply Tag Style command) and
+  `ApplyToType` write the code (`{size}{style}_{colour}`, the TAG-01 format) and still drive a switch when the
+  family has it. A STING tag type with neither is counted and named — in the Apply Tag Style dialog, the
+  Migrate Tag Families summary, the Propagate per-family log line and a `StingLog` warning — rather than
+  skipped.
+- **Conformance.** Family Conformance check (4) passes with either `TAG_STYLE_CODE_TXT` or the sampled
+  switches; with neither it says so and names what is missing.
+- **Expected effect.** ~36 parameters per door tag instead of 163, so ~28 s instead of ~124 s at 0.78 s each.
+  Propagated families inherit whatever the universal master carries, so they keep its switches until the
+  master is rebuilt.
+- **Create Tag Families adds type-level parameters as TYPE.** Its `AddSharedParameters` (which also serves
+  declared families and the tie-in loops) passed `isInstance: true` for every parameter, so on a family built
+  that way `TAG_STYLE_CODE_TXT` — now the only record of a new family's style — had no per-type value, and the
+  depth gates and box / leader parameters were undrivable for the same reason. One rule now decides TYPE vs
+  INSTANCE for all three adding paths: `Core/TagFamilyParamScope.cs` (Revit-free) via
+  `TagFamilyConfig.IsTypeScopedParam`. TYPE: the depth gates, `StyleParams` (code, opted-in switches, box /
+  leader / scale / depth), `STING_TAG_POS`, the depth cache, any `TAG_BOX_*` / `TAG_LEADER_*` and any style
+  switch. Everything else (`ASS_TAG_*` containers, tokens, description, label params) stays INSTANCE.
+  Migrate's old rule (everything but `ASS_TAG*` is type) and Family Parameter Creator's inline set gave the
+  same answer for their lists and now call the shared rule. Parameters already on a family are not re-scoped.
+- **Remaining (logged on TAGFAM-9).** Colour schemes, switch-by-discipline, the scale tiers and
+  `TokenProfileApplier` still set only switches, so on a switch-less family they record no style.
+- **Tests.** `StingTools.Tags.Tests/TagStyleFamilyParamsTests.cs`, 29 cases: the shipped field binds through
+  the real parser with nothing rejected, every entry is a valid code, `StyleParams` carries no switch the
+  catalogue does not list and is composed from the catalogue, `TAG_STYLE_CODE_TXT` leads the list and is TEXT in
+  `MR_PARAMETERS.txt`, the writers and conformance check use it. **RED against `origin/main`: 9 of 29 failing;
+  GREEN: 29 of 29.** `TagFamilyParamScopeTests.cs`, 22 cases: the TYPE / INSTANCE rule by name (including
+  `TAG_7_SECTION_VISIBLE_A_BOOL` staying INSTANCE, which tightened the switch-shape match), and that
+  `AddSharedParameters`, Migrate and Family Parameter Creator all call it. **RED against the first commit of
+  this branch: 5 of 22 failing; GREEN: 22 of 22.** Full Tags suite 5,532 passing, 0 failing (after rebasing onto origin/main with #1040 and #1045).
+#### Completed (TAGFAM-7 tie-in tag families renamed to their declared names, 2026-10-01)
+
+- `TieInPointFamilies` carried the verbose declared name as the suffix for Pipe, Duct and Cable Tray, so
+  `GetTieInFamilyName` missed `VariantSuffixToCsvName` and appended " Tag": the families were built and
+  shipped as `STING - Tie-In Point Tag (Duct — HVAC) Tag` etc. while the MEP tag config and
+  `PerFamilyTierMap` declare them without it. The suffixes are now `Tie-In Pipe` / `Tie-In Duct` /
+  `Tie-In Cable Tray` (keys already in `VariantSuffixToCsvName`), and the three `.rfa` files in
+  `Data/TagFamilies` were `git mv`ed to the declared names. Manifest `familyFile` entries follow (ids and
+  checksums unchanged — `restamp_content_manifest.py` reports 210/210 match).
+- One alias table: `Tags/TagFamilyNameAliases.cs` (Revit-free, `TagFamilyConfig.LegacyFamilyNames` points
+  at it) maps each old name to its canonical one and holds the matching rule — trimmed, case-insensitive,
+  "/" read as "-" (a family loaded from a file cannot carry "/", so `LV/ELV` declared is `LV-ELV` loaded).
+  `PerFamilyTierMap.Resolve` now tries exact, then legacy alias, then that match.
+- Existing projects are migrated by **in-place rename on next load**: Load Tag Families and Create Tag
+  Families (`Tags/TagFamilyLegacyRename.cs`) rename a project family that has an old name to the library
+  name when the project does not already hold the new one — placed tags stay on it, and the load then
+  updates it rather than adding a second family. When both are present it is reported and nothing is
+  changed. No family is ever deleted. Renames and conflicts are logged and listed in the load report.
+- Gate: `StingTools.Tags.Tests/TagFamilyNameGateTests` — every creator name equals its CSV /
+  `PerFamilyTierMap` declaration (after "/"-"-") or has none; no doubled "…) Tag"; every shipped `.rfa` is
+  a generated or declared name; no legacy name ships; every alias maps to a name that is generated and
+  shipped; the tier map resolves legacy and "-" spellings. RED against the main creator and library
+  (4 failing), GREEN after. Two older disagreements of the same kind (Specialty Equipment Tag Asset /
+  General) are listed as known and logged as **TAGFAM-10**. Tags suite 5,169 passed; plugin build 0/0.
+- **Not run in Revit.** The rename path (`Family.Name` set inside a transaction) is untested against a
+  real project that holds the old names.
+
+#### Completed (TAGACC-25 discipline profiles: CollisionMode applied, five settings retired, 2026-10-01)
+
+- Decision (architect, TAGACC-25): implement `CollisionMode`; retire `SeqScheme`, `SeqPadWidth`,
+  `SeqIncludeZone`, `DefaultZone`, `DefaultLoc`. SEQ format stays project-wide — the counter rebuild,
+  `MergeSeqSidecar`, `NormaliseHeldSeq` and the validator (`EffectiveSeqPad`) assume one format — and LOC/ZONE
+  fallbacks live only in `STING_TAG_TOKEN_POLICY.json`.
+- `Core/TaggingModels.cs`: the five properties, the interim `IgnoredSettings()` and the unused snake_case
+  `FromDict` parser are gone. New Revit-free `DisciplineProfileKeys`: `Retired` (PascalCase + snake_case,
+  each with its replacement — `SEQ_SCHEME`, `SEQ_INCLUDE_ZONE`, `TAG_FORMAT.num_pad`, the token policy),
+  `Classify` / `Inspect` (Known / Retired / Unknown, with a "did you mean" for e.g. `collision_mode`), and
+  the generic `ResolvePrecedence`.
+- `Core/TagConfig.cs`: before deserialising `DISCIPLINE_PROFILES`, the raw keys of each profile are scanned;
+  every retired or unknown key gets one `StingLog.Warn` naming it (and its replacement) and is kept in
+  `TagConfig.DisciplineProfileKeyFindings`; the remaining fields still load. Newtonsoft used to drop such keys
+  without a word. New `TagConfig.ResolveCollisionMode(explicitChoice, disc)`: explicit dialog choice >
+  `DISCIPLINE_PROFILES[DISC].CollisionMode` > `DEFAULT_COLLISION_MODE` > AutoIncrement.
+- `Tags/TagAndCombineCommand.cs` — the only caller that used `DefaultCollisionMode` as the effective mode —
+  resolves per element from the stored DISC token, else the category's DISC. Paths where the user picks a mode
+  in a dialog are unchanged; SEQ allocation is untouched. (`StingAutoTagger` hard-codes AutoIncrement and never
+  read `DefaultCollisionMode`, though the property's doc comment said it did; the comment is corrected, the
+  behaviour is not changed.)
+- Discipline Profiles report: shows `CollisionMode` when set; "Set but NOT applied" is replaced by
+  "Retired (TAGACC-25): … — use …" and "Unknown key" lines from the raw config, including a profile whose
+  JSON failed to load.
+- Tests (`StingTools.Tags.Tests`): `DisciplineProfileIgnoredSettingsTests` replaced by
+  `DisciplineProfileSettingsReadTests` (every public `DisciplineProfile` property is read outside
+  `TaggingModels.cs`) — **RED** against the old model: 6 unread (`CollisionMode, SeqScheme, DefaultZone,
+  DefaultLoc, SeqIncludeZone, SeqPadWidth`); **GREEN** after. New `DisciplineProfileKeysTests` (22 cases:
+  both spellings of every retired key, known/unknown keys, all four precedence levels, enum binding from
+  JSON). Full Tags suite **5,180 passed, 0 failed**.
+- `dotnet build StingTools/StingTools.csproj -c Debug`: 0 errors, 0 warnings. `check_roadmap_ids`,
+  `check_docs_index`, `check_param_name_targets`, `check_token_policy_wired`: OK.
+- **Not run in Revit.**
+
+#### Completed (DRAW-9 in-Revit smoke failures: curved walls named, failed provenance stamps reported, deleted pipe's notes removed, 2026-10-01)
+
+Verified by unit tests only. The in-Revit smoke rerun (`tools/run_revit_smoke.ps1`) has not been done;
+DRAW-9 stays open in the ROADMAP until it is.
+
+- **Curved wall skipped silently (`ElementDimensionerSmokeTests.WallLength_…_CurvedWarns_…`).** The
+  warning "no pair of planar end faces (curved or joined?)" existed but could not be reached for a curved
+  wall: `TryWallAxis` returned false for any location curve that is not a `Line`, and `RunWallLength`
+  `continue`d on it. The smoke run showed `warnings: []`. `TryWallAxis` now says which kind of location it
+  found (`WallLocationKind`: arc, other curve, none, degenerate), and `WallAxisRules.SkipWarning` (Revit-free,
+  new `Core/Drawing/Dimensioning/WallAxisRules.cs`) names the wall for every kind it cannot dimension.
+  `AutoDimOpenings` had the same silent `continue` and uses the same warning.
+- **Drainage notes treated as orphans after the pipe moved (`DrainageInvertSmokeTests.Invert_PlanView_…`).**
+  Root cause: `StingAnnotationProvenanceSchema` is write-locked (`AccessLevel.Vendor`) to VendorId
+  `Planscape`. ricaun.RevitTest runs the tests inside its own add-in, VendorId `ricaun` (read from the
+  `.addin` bundled in ricaun.RevitTest.TestAdapter 1.11.1), so Revit refused every `SetEntity` — "not
+  allowed to the current add-in". `Stamp` caught that and wrote a `StingLog` line only. The notes were
+  placed, re-runs still matched them by text and position, and only when the pipe moved did the engine
+  report them as "older, unstamped" notes that "predate provenance stamping" — which was not true.
+  - The smoke project now carries `ricaun.RevitTest.Application.VendorId = Planscape`, which ricaun's
+    console writes into its application `.addin` (`UpdateRevitAddinFileUsingTestMetadata`), so the
+    harness writes Extensible Storage the way the plugin does in production.
+  - A stamp that fails is now a run warning, not just a log line: `Stamp(…, out error)` gives the reason,
+    `ProvenanceStampTally` (Revit-free, in `AnnotationProvenance.cs`) counts attempts and failures, and
+    `AutoSpotInvert`, `AutoDimWallLength`, `AutoDimOpenings` and `AutoDimColumnGrid` report
+    "N of M annotation(s) were placed but could not be provenance-stamped (reason)…", naming the required
+    VendorId when Revit's refusal is the vendor lock. The orphan warning no longer claims the notes
+    predate stamping; it says they carry no stamp, for either reason.
+- **Smoke rerun on 3bf1a78b6 (Revit 2025):** the wall-length test and the moved-pipe step now pass, so the
+  harness does write stamps. The drainage test then failed one step later: "deleted pipe: its IL/gradient
+  notes were left behind. warnings: []".
+- **Deleted pipe's notes left behind.** Root cause: `DrainageInvertDimensioner.Run` returned as soon as the
+  view had no drainage pipe (`if (pipes.Count == 0) return;`). The fixture has one drain, so once it was
+  deleted the note pass never ran. The pass holds the cleanup (a stamped note whose pipe no longer exists
+  is removed), so that cleanup was unreachable, and nothing was warned. `Run` now reads the stamped notes first
+  and runs the pass when the view has drainage pipes OR stamped notes (`InvertNoteRules.NeedsPass`). The
+  removal rule moved, unchanged, to `InvertNoteRules.KeysToRemove` (Revit-free). A stale note that cannot
+  be deleted is now a warning, not only a log line.
+- **Tests.** `StingTools.Tags.Tests/AnnotationSmokeFixTests.cs`:
+  - First round: RED 9 failed / 2 passed of 11, measured against helpers that encoded the pre-fix
+    behaviour (no warning). GREEN 12 passed. One case checks that the VendorId in the warning matches
+    `StingTools.addin` and `StingSchemaBuilder.VendorId`.
+  - Deleted pipe: RED 1 failed / 17 passed of 18, with the gate encoding the old "no pipes, no pass"
+    behaviour. GREEN 18/18. The four `KeysToRemove` cases passed from the start: they pin the existing
+    removal rule, which was correct but never reached.
+  - Full `StingTools.Tags.Tests`: 5,176 passing.
+- Not changed: the other stamp sites (`AnnotationRunner` grid/level chains and match-line frames,
+  `MatchLineEngine` captions, `MEPDimensioner`) still only log a failed stamp — listed under DRAW-9.
+#### Completed (TAGFAM-6 measured: the shared-parameter cost is Revit's, 2026-10-01)
+
+- Timed headlessly in Revit 2025 against the `origin/main` build (`pyrevit run
+  tools/pyrevit/headless/time_add_shared_params.py`; it loads `STING_DLL` or the smoke-test build and
+  calls `CreateTagFamiliesCommand.AddSharedParameters` by reflection on a throwaway Metric Door Tag family,
+  nothing saved). Door Tag, 163 parameters, 3,668-definition `MR_PARAMETERS.txt`:
+  - lookup alone — old per-name walk **2.42 s**, index (#1027 / #1029) **0.03 s**;
+  - `AddSharedParameters` end to end — **123.8 s**.
+- `profile_add_params.py` isolates it: `FamilyManager.AddParameter` costs ~0.78 s per parameter whether in
+  one transaction (127.5 s), with a full parameter scan before each add as `TagParamInjector` does
+  (130.1 s, the scans 0.1 s), or in transactions of 20 (131.0 s). **The earlier TAGFAM-6 entries
+  overstated what the index fix would do: it removed ~2 % of the time.** The lever left is the number of
+  parameters per family — logged as TAGFAM-9 for a decision.
+
+#### Completed (TAGFAM-3 finished: 3.5 mm copies and door boxes on all four specialist tags, run headlessly, 2026-10-01)
+
+- **Run without the Revit UI.** `pyrevit run` launches Revit 2025, runs a script and closes it, so the
+  Size Copies step no longer needs anyone at the keyboard. `tools/pyrevit/headless/run_size_copies.py` opens
+  the four families from `STING_TAG_BUILD` (env, default `Documents\STING_TAG_BUILD`), runs the Size Copies
+  pushbutton code unchanged and logs to `size_copies_run.log`; `check_size_switches.py` reports every
+  label / box association and each type's switch values and exports a PNG per type.
+- **Size Copies bug fixed.** Under pyRevit's IronPython `ElementType.Name` raises `AttributeError: Name`;
+  the first run rolled back Fire Door, Accessible Door and Room Finish with "FAILED: Name". Type names are
+  now read through `Element.Name.GetValue` with a parameter fallback. The script also no longer re-saves a
+  family it did not change, so a repeat run leaves the files — and their manifest checksums — as they were.
+- **Result.** Each family has a 2.5 mm label on `TXT_2_5` and a 3.5 mm copy on `TXT_3_5`; Fire Door and
+  Accessible Door have a four-line Tag Box per size on the same switch; each size type sets only its own
+  switch. In a throwaway project (metric template, one door, one room, nothing saved) the two door tags
+  each drew one box — small for 2.5, large for 3.5 — with "D01" at the matching size. The room tags resolve
+  their text (`101 / F: W: / C: B:` and `101 / Comp / FR min / Esc pers`) but the export did not draw any
+  room tag, the template's stock one included, so they were not seen in an image.
+- The four `.rfa` files replace the label-only versions in `Data/TagFamilies`; `STING_CONTENT_MANIFEST.json`
+  re-stamped with `tools/restamp_content_manifest.py --apply` (the TAGFAM-8 gate failed until then, as
+  designed). `StingTools.Tags.Tests` 5,158 passing.
+
+#### Completed (TAGACC-26 project_config.json keys: one registry, checked against the code, 2026-10-01)
+
+- `TagConfig.LoadFromFile` warns about any key it does not recognise ("check for typos"). Its list was kept by
+  hand inside the loader and had drifted both ways:
+  - about 70 keys the plugin really reads or writes were reported as typos — every `COST_*`, `BOQ_TENDER_*`
+    and `WARNING_SLA_*` setting, and even keys the loader itself reads (`FOLDER_CODE_SUFFIX`,
+    `DEFAULT_COLLISION_MODE`, `PROPAGATE_REV_ON_CREATE`) or `SaveToFile` writes (`CATEGORY_VISUAL_POLICY`,
+    so every saved file warned on the next load);
+  - four listed keys are read by nothing: `SEQ_LEVEL_RESET` (SEQ is never reset per level — `SeqLevelReset`
+    is only compared by the migration guard), `DD_SCHEDULE`, `DD_REQUIREMENTS`, `TRADE_DURATION_OVERRIDES`;
+  - the list was case-insensitive while every reader is case-sensitive, so `seq_scheme` passed the check and
+    did nothing.
+- `Core/ProjectConfigKeys` (Revit-free) holds the known keys, the `BOQ_TENDER_` prefix family, keys other
+  commands write with their own JSON code (checked by hand), and a `NotApplied` map. The loader warns for
+  unknown keys (case-sensitive) and separately says a not-applied key "has no effect".
+- **Gate** `ProjectConfigKeysTests`: every key read through `GetConfig*`, set through `SetConfigValue`, read at
+  the top level of `LoadFromFile` or written by `SaveToFile` is known; every known key is used by some code;
+  every not-applied key is used by none. Removing a real key fails it; adding an unused one fails it.
+  `StingTools.Tags.Tests` 5,157 passing; build 0 / 0.
+
+#### Completed (TAGACC-25 interim: unapplied discipline-profile settings are named, 2026-10-01)
+
+- Six `DISCIPLINE_PROFILES` settings load into `DisciplineProfile` and are read by nothing:
+  `CollisionMode`, `SeqScheme`, `DefaultZone`, `DefaultLoc`, `SeqIncludeZone`, `SeqPadWidth`. A project that
+  set one got no effect and no word. Implementing them changes how tokens and SEQ keys are built, so that
+  stays a decision (ROADMAP TAGACC-25). Until then `DisciplineProfile.IgnoredSettings()` names them: the
+  loader logs a warning per discipline, and *Discipline Profiles* shows "Set but NOT applied".
+- **Gate** `DisciplineProfileIgnoredSettingsTests`: every profile property is either read somewhere in the
+  plugin or listed by `IgnoredSettings()` — and an implemented one must come off the list. Dropping one name
+  fails it. `StingTools.Tags.Tests` 5,145 passing; build 0 / 0.
+- (`DisciplineProfile.FromDict`, a snake_case parser, has no callers; the loader binds the PascalCase names
+  the in-app example uses. Left in place, noted here.)
+#### Completed (TAGACC-24 the project's SEQ pad width reaches the SEQ, 2026-10-01)
+
+- `TagConfig.EffectiveSeqPad` (the width every SEQ is padded to) prefers `TagConfig.SeqPadWidth` — default 4 —
+  over `ParamRegistry.NumPad`, and the only writer of `SeqPadWidth` was the dock panel's Tokens & Depth
+  apply. Consequences: `TAG_FORMAT.num_pad` in `project_config.json` changed `NumPad` but never the SEQ;
+  the Tag Format command (TAGACC-23) likewise; and a pad chosen in the panel, saved to the file by any later
+  `SaveToFile`, was back to 4 after a restart (the panel's latch then protected the "project" format it
+  believed had loaded), so one model collected 5- and 4-digit SEQs. The auto-tagger, which never goes
+  through the panel, always used 4.
+- `ParamRegistry.ApplyTagFormatOverrides` — the one place the loader, the Tag Format command and the panel
+  all apply a format — now sets `SeqPadWidth = NumPad`, before its early return.
+- **Behaviour change:** only where a project's saved `num_pad` is not 4. New SEQ values take that width;
+  existing tags are untouched unless re-tagged with Overwrite, which already normalises to the current pad
+  (TAGACC-4). Projects on the default 4 see no change.
+- **Tests** `SeqPadSyncTests`: the method sets it after the NumPad override and before any return; nothing
+  but it and the panel writes `SeqPadWidth`. Fails against main. `StingTools.Tags.Tests` 5,142 passing;
+  build 0 / 0. **Not run in Revit.**
+- Found alongside, logged as **TAGACC-25** (open): four `DISCIPLINE_PROFILES` fields are parsed and never
+  read (`default_zone`, `default_loc`, `seq_include_zone`, `seq_pad_width`).
+
+#### Completed (TAGACC-23 Tag Format saves the format under names the loader reads, 2026-10-01)
+
+- **The bug.** `ConfigurableTagFormatCommand` saved a `TagFormatConfig` object as `TAG_FORMAT`; with no
+  `JsonProperty` names it serialised as `Separator` / `NumPad` / `SegmentOrder`. `TagConfig.LoadFromFile`
+  reads `separator` / `num_pad` / `segment_order` from a case-sensitive dictionary, so a format set there was
+  never applied — the dialog said "Settings saved" and the next tag used the old one. Worse, the save
+  replaced the whole section, so the format the Project Setup Wizard had written (through
+  `TagConfig.SaveToFile`, lowercase) was lost and the project reverted to defaults on the next load. The
+  command also never applied the format in the current session.
+- **The fix.** `TagFormatConfig` moves to `Tags/TagFormatConfig.cs` (Revit-free) with the loader's names
+  pinned as constants; the loader and `SaveToFile` use the same constants. The command applies the saved
+  format immediately (`ParamRegistry.ApplyTagFormatOverrides`, as loading does). A `TAG_FORMAT` written in
+  the old names is logged on load ("never applied … re-save it") rather than applied: switching a project to
+  a format nobody has seen take effect would change how its tags are built.
+- **Tests** `TagFormatConfigTests` (4): serialised names, reading the `SaveToFile` shape, recognising the old
+  section, and the loader / saver using the shared keys. Dropping the `JsonProperty` names fails 2.
+  `StingTools.Tags.Tests` 5,108 passing; build 0 / 0. **Not run in Revit.**
+#### Completed (TAGACC-22 Tag Rule Engine / Tag Format no longer replace an unreadable project_config.json, 2026-10-01)
+
+- `TagIntelligenceHelper.SaveRules` and `SaveFormatConfig` read `project_config.json` before writing, but on a
+  parse failure they logged "Config parse fallback" and wrote a fresh file with only `TAG_RULES` or
+  `TAG_FORMAT` — so one stray comma in the file, followed by *Tag Rule Engine* or *Tag Format*, erased every
+  other project setting. Both now write their key through `ConfigFileMerge.Merge` (TAGACC-19) via a temp
+  file, and an unreadable file throws; `TagRuleEngineCommand` and the Tag Format dialog already catch and
+  show "Failed to save". The other `project_config.json` writers (Tag Rules, Project Cfg toggles, paragraph
+  preset, output location, permissions) were checked: they parse without a catch-and-replace fallback.
+- **Test** `ConfigFileMergeTests.Tag_intelligence_writers_merge_and_never_replace_an_unreadable_file` (fails
+  against main). `StingTools.Tags.Tests` all passing; build 0 / 0.
+
+#### Completed (TAGACC-21 proximity copy rules are testable and share the audit's vocabulary, 2026-10-01)
+
+- `CopyTokensFromNearest` (TAGACC-11) decided same-floor and "was the neighbour's value derived?" inline,
+  around Revit reads, with no test, and its derived/not-derived list was a second copy of the source
+  vocabulary the Token Confidence Audit uses (TAGACC-18). The rules move to `Core/ProximityRule`:
+  `SameFloor` (same level when both have one, else |Δz| ≤ 5 ft), `LocIsCopyable` / `ZoneIsCopyable` (a High
+  band in `TokenConfidenceBands`, or a blank source from before provenance was recorded), `SysIsCopyable`
+  (detection layer below 6). `ParameterHelpers` reads the levels, points and sources and calls them.
+- **One behaviour change:** a LOC / ZONE source the tagger never writes (a hand edit) used to be copied,
+  because the old check was a blacklist; it is now treated as not derived, as the audit already did.
+- **Tests** `ProximityRuleTests` (35), including one that holds proximity and the audit to the same answer
+  for every source the tagger writes. Making `SameFloor` ignore levels fails 2; letting Medium sources
+  through fails 4. Build 0 / 0; `StingTools.Tags.Tests` 5,119 passing. **Not run in Revit.**
+
+#### Completed (TAGACC-20 SYS connector rules are testable, 2026-10-01)
+
+- An audit of which TAGACC fixes have a test or protocol step found TAGACC-7 / 8 with none: the rules
+  lived inside `TagConfig.GetSysFromConnector` / `RefineHydronic`, wrapped around Revit connector
+  reads. They are now `Core/SysConnectorChoice` — `Choose` (primary, else the category's domain, else
+  first non-auxiliary, else first; connector order kept), `PreferredDomain`, `RefineHydronic` (HWS read
+  from HYDRONIC with a known fluid temperature ≤ 288.15 K is CHW). `TagConfig` reads the connectors and
+  the temperature and calls them; behaviour unchanged.
+- **Tests** `SysConnectorChoiceTests` (19): an AHU takes air whatever the connector order, a boiler is not
+  its gas connection, a sink takes its first piping service, primary wins, auxiliary-only falls back, the
+  15 °C boundary both sides, unknown temperature unchanged. Reverting `Choose` to "first connector" fails 2;
+  making the boundary strict fails 1. Build 0 / 0; `StingTools.Tags.Tests` 5,100 passing.
+#### Completed (TAGFAM-6 follow-up: one shared-parameter index for every tag command, 2026-10-01)
+
+- Three more commands carried a private `FindSharedDefinition` that walked the whole shared-parameter
+  file for every name: `MigrateTagLabelReferencesCommand` (once per remapped name **per family**, across
+  the library), `FamilyLabelAuthor.BindSharedParameters` (per label parameter per family) and
+  `StampGateStatusCommand` (4 names). All four sites, the creator included, now use
+  `Tags/SharedParamDefinitionIndex` — built once per opened file (Migrate: once per run), first exact-name
+  match as before. The private copies are removed.
+- **Gate** `SharedParamLookupGateTests`: no source file defines a per-name `FindSharedDefinition` walk
+  again (fails with any one copy restored). Build 0 / 0; `StingTools.Tags.Tests` 5,082 passing.
+  **Not timed in Revit.**
+#### Completed (TAGFAM-8 content manifest lists every shipped tag family, 2026-10-01)
+
+- `Data/TagFamilies` held 210 `.rfa` files; `STING_CONTENT_MANIFEST.json` listed 206. The four TAGFAM-3
+  families (Fire Door, Accessible Door, Room Finish, Fire Compartment) had no entry, so `ContentManifest`'s
+  checksum verification never covered them. Added with discipline `A` (their config declaration) and the
+  family name as `category`, as the other variant families do — a `Doors` / `Rooms` category would let a
+  category lookup return a specialist tag instead of the base Door / Room tag. The coverage note now says
+  what the list is.
+- **Gate** `ContentManifestLibraryTests`: every `.rfa` is listed, every entry ships, every checksum matches,
+  and the keys read are the ones `ContentManifest` binds. Against main's manifest it names the four missing
+  files. Changing a family on purpose now means re-stamping it with
+  `tools/restamp_content_manifest.py --apply` — the tool's own rule (re-stamping is a deliberate step).
+
+#### Completed (TAGFAM-6 shared-parameter lookup indexed once per family, 2026-10-01)
+
+- `TagFamilyCreatorCommand.AddSharedParameters` found each of ~199 parameters by walking every group and
+  definition of the shared-parameter file through the Revit API (~3,300 definitions, so ~650k reads per
+  family), after a separate pass that only counted them. It now walks the file once, building a
+  name → `ExternalDefinition` index (first match by exact name, as before) while counting, and the
+  private `FindSharedDefinition` is removed. Behaviour is unchanged; the speed-up is **not measured** —
+  the 5-minutes-per-family figure from the 2026-09-30 run needs re-timing in Revit (worklog NEEDS REVIT
+  CHECK). Build 0 errors / 0 warnings; `StingTools.Tags.Tests` all passing.
+#### Completed (TAGFAM-5 arrowheads resolved in the family document, 2026-10-01)
+
+- **The bug.** `MigrateTagFamiliesCommand` and `PropagateUniversalTagCommand` (clone and master priming)
+  built `TagTypeVariantWriter.BuildArrowheadLookup(doc)` once from the PROJECT and passed it into
+  `CreateStandardVariants`, which sets `LEADER_ARROWHEAD` on the FAMILY document's types. ElementIds are
+  per-document, so a project id either named some other element in the family (wrong arrowhead, or a
+  throw caught and logged per type) or nothing. `TagFamilyCreatorCommand` already resolved them in the
+  family document.
+- **The fix.** All three call sites pass `BuildArrowheadLookup(famDoc)` / `(mfd)`; the project-level lookup
+  and the parameters that threaded it are gone, so it cannot be passed again. A family that has no
+  matching arrowhead type now logs "arrowhead '…' not present" — copying arrowhead types into a family is
+  not done here.
+- **Test** `ArrowheadLookupDocumentTests`: every `TagTypeVariantWriter.CreateStandardVariants` call (4)
+  resolves the lookup inline and never from `doc`; fails against main's Migrate. `StingTools.Tags.Tests`
+  4,626 passing; build 0 errors / 0 warnings. **Not run in Revit.**
+
+#### Completed (TAGACC-19 saving tag settings keeps the rest of project_config.json, 2026-10-01)
+
+- **The bug.** `project_config.json` is shared: besides the tag maps it carries `SEQ_SCHEME`,
+  `SEQ_INCLUDE_LOC` / `_ZONE`, `SEQ_LEVEL_RESET`, `CDE_FIRST_LAYOUT`, `FOLDER_CODE_SUFFIX`, every
+  `COST_*` / `BOQ_TENDER_*` rate, SLA thresholds, permissions and more. Both whole-file writers
+  rebuilt it from their own key list: *Save Config to Project* wrote 13 keys (dropping even
+  `TAG_PREFIX`, `CATEGORY_SKIP`, `CATEGORY_TOKEN_OVERRIDES`, `COMPLIANCE_GATE_PCT` and the
+  auto-tagger switches), and `TagConfig.SaveToFile` — called by the Project Setup Wizard, the
+  auto-tagger toggles and Tag Ops — wrote its ~25. One click reset everything else to defaults,
+  including the SEQ keys that decide how the next tags are numbered.
+- **The fix.** `Core/ConfigFileMerge.cs` overlays the owned keys on the file as it is and keeps
+  every other key in place. `TagConfig.SaveToFile` uses it, writes through a temp file, and
+  refuses (logged, returns false) rather than overwrite a file that is not valid JSON. *Save Config
+  to Project* now calls `TagConfig.SaveToFile` — one writer. It no longer adds
+  `LEADER_CLEARANCE_MARGIN_FT` when absent (the reader defaults it to 0.5); an existing value is kept.
+- **Tests** `ConfigFileMergeTests` (10): SEQ / folder / cost / nested keys survive with their values,
+  owned keys overwrite, order kept, blank file, unreadable file refused, and a source check that both
+  writers use the merge (fails against main's sources). `StingTools.Tags.Tests` all passing; plugin
+  build 0 errors / 0 warnings. **Not run in Revit.**
+#### Completed (TAGACC-18 Token Confidence Audit reads the sources the tagger writes, 2026-10-01)
+
+- **The bug.** The Token Confidence Audit (`TokenConfidenceAudit`) classified `ASS_ZONE_SOURCE_TXT`
+  as High only for `Room` / `TYPE_OVERRIDE`. `PopulateAll` also writes `ScopeBox` (a `STING-ZONE::`
+  box) and `Proximity` (copied from the nearest tagged element) for ZONE, and `Proximity` for LOC.
+  All three fell through to **Low**, so a zone drawn as a scope box was reported as a silent default.
+  The "silent BLD1" count tested the literal `BLD1`, which the token policy's fallback need not be.
+- **The fix.** The bands live in `Core/TokenConfidenceBands.cs` (Revit-free) and each carries a
+  reason. `ScopeBox` is High for both tokens; `Proximity` is Medium (inherited, not detected). The
+  silent count is "LOC_SOURCE = Default", whatever value was written. The report lists a tally of
+  reasons, and the CSV now has one row per element with any Medium or Low token, with band and
+  reason per token (columns `*_BAND` / `*_REASON`; the old `Bands` column is gone).
+- **Tests** `TokenConfidenceBandsTests` (26 cases), including one that reads the source strings
+  `ParameterHelpers.cs` writes to `LOC_SOURCE` / `ZONE_SOURCE` and fails if the classifier does not
+  know one. With the ZONE `ScopeBox` case removed, 2 fail; with it, all pass. `StingTools.Tags.Tests`
+  4,625 passing; plugin build 0 errors / 0 warnings. **Not run in Revit.**
+#### Completed (TAGFAM-3: the four specialist tag labels, 2026-10-01)
+
+- **Built in the Revit 2025 Family Editor** on the families Create Tag Fams made (category, size
+  types and `TXT_*` switches already set), following `docs/SPECIALIST_TAG_BUILD_SHEET.md`:
+  `STING - Fire Door Tag` (5 rows), `STING - Accessible Door Tag` (8), `STING - Room Finish Tag`
+  (5), `STING - Fire Compartment Tag` (4). Each label's parameters were added from its
+  `_build\*.params.txt` file. Label type `2.5mm` (Arial 2.5 mm, transparent), **left-aligned**
+  and vertically centred — the user's ISO rule, now written into the sheet.
+- **Drawing types repointed** (DT-2): `arch-fire-strategy-A1-1to100` Doors → Fire Door Tag, Rooms →
+  Fire Compartment Tag; `arch-accessibility-A1-1to100` Doors → Accessible Door Tag;
+  `arch-floor-finishes-A1-1to100` Rooms → Room Finish Tag. Checksums re-stamped with
+  `tools/StampDrawingTypeChecksums` (3 drifted, `--check` clean).
+- **Found while building:** a calculated value cannot be named *Operation* on a door tag (doors
+  have a built-in *Operation*); Accessible Door's row is *Door operation*. Sheet updated.
+- **Not done:** the 3.5 mm label copy and the door box (sheet §Types, §Box). Tests 4,599 passing.
+  Not yet placed on a real drawing.
+
+#### Completed (TAGFAM-2 first Revit run, hub buttons, TAGFAM-4 category decisions, 2026-09-30)
+
+- **Run in Revit 2025** (this branch's build, throwaway `Project1`): the confirmation listed 211 families,
+  5 of them from the config. The four specialist families were built, each with 199 parameters,
+  types `2.5_NOM_BLACK_Open30_T2` / `3.5_NOM_BLACK_Open30_T2` and its `_build\*.params.txt` (checked:
+  only the label's parameters and their groups, UTF-8 no BOM, LF). Measured: adding the parameters
+  takes about 5 minutes per family — the same `AddSharedParameters` every creator path uses.
+- **Curtain System Tag cannot be made this way.** Revit 2025 ships no Curtain System Tag template and
+  refused the move from Generic Tag: *"The input category id cannot be assigned as the new category
+  for this family."* The command reported it and saved nothing, as designed. The declaration is
+  removed; `DeclaredTagFamiliesTests` now fails if one is added back.
+- **Every STING Hub ribbon button was read-only.** The 16 `Hub*Command` wrappers were
+  `TransactionMode.ReadOnly` but run the dock-panel command synchronously (since `15efd95a5`), so any
+  write failed with *"Cannot modify the document for either a read-only external command…"*. The run
+  above loaded 0 of 211 families through the Tag Families hub button. All 16 are now `Manual`.
+- **TAGFAM-4, decided and applied** (names checked against `BuiltInCategory` in Revit 2025's
+  `RevitAPI.dll`):
+  - *No longer tagged:* Analytical Duct Segments, Analytical Pipe Segments (analysis objects, not
+    assets; their enum names in the category map, `OST_Analytical*Segments`, did not exist in Revit —
+    the real ones are `OST_DuctAnalyticalSegments` / `OST_PipeAnalyticalSegments`) and Area Based Loads
+    (an electrical analysis category, mapped to structural `OST_AreaLoads` and filed under S).
+  - *Removed:* `Wash` — no such Revit category; the map bound its parameters to `OST_Planting`.
+  - *Renamed:* `MEP Ancillary` → `MEP Ancillary Framing`, mapped to `OST_MEPAncillaryFraming`. The old
+    name matched no Revit category, so those elements were never tagged, and the map bound their
+    parameters to Mechanical Equipment.
+  - *Declared (universal label):* `STING - Temporary Structure Tag` and `STING - MEP Ancillary Framing
+    Tag`. Revit has tag categories for both (`OST_TemporaryStructureTags`,
+    `OST_MEPAncillaryFramingTags`); whether Revit lets a Generic Tag family move into them is **not yet
+    tested** — the next run reports it either way.
+  - Applied to the `DISC_MAP` / SYS / PROD defaults (`TagConfig.Defaults.cs`) and to
+    `PARAMETER_REGISTRY.json` (`category_enum_map`, `universal_categories`, container groups). A
+    project whose `project_config.json` carries its own `DISC_MAP` keeps its own entries.
+- Tests 4,192 passing; plugin build 0 / 0.
+
+#### Completed (TAGFAM-1: Create Tag Fams builds the families the tag config declares, 2026-09-30)
+
+- **The gap.** Create Tag Fams built only the families in `TagFamilyConfig`'s C# tables. The four
+  specialist tags (Fire Door, Accessible Door, Room Finish, Fire Compartment) were declared in the
+  ARCH config, bound, preset and wanted by drawing types, yet the button reported every family
+  already loaded. Measured: tables 206 = library 206; config declares 4 more.
+- **A declaration is now the request to build.** `TagFamilyConfig.DeclaredOnlyFamilies()` reads
+  every `STING_TAG_CONFIG_v5_0_*.csv` through `TagConfigDeclarations` and returns the `STING - …`
+  families the tables do not produce (masters such as `STING_LPS_Tag_Universal` are excluded; names
+  compare by `NormaliseKey`, so spelling variants of built families are not built twice). Create Tag
+  Fams builds them in a new step, counts them in its totals and confirmation, and
+  `AllFamilyNames()` offers them in the Drawing Type editor. Adding a family is one config row.
+- **Born in the declared category.** Each is created from the category's template when installed,
+  else Generic Tag, then moved to the tag category its declaration names
+  (`TagCategoryResolver.FindTagCategory`, now internal). A host with no tag category fails that
+  family instead of saving it in the wrong one. This matters most for hand-built families, which
+  Propagate Universal never touches.
+- **Hand-built labels get everything but the rows.** A family with its own `LabelMaster` also gets
+  (a) its size types from the style catalogue: the declared discipline's default at each ISO 3098
+  size (`2.5_NOM_BLACK_Open30_T2`, `3.5_NOM_BLACK_Open30_T2` for A), with family Yes/No switches
+  `TXT_2_5` / `TXT_3_5` ticked one per type; and (b) `_build\<family>.params.txt`, a
+  shared-parameter file cut from `MR_PARAMETERS.txt` (`Tags/SharedParamSubset.cs`, GUIDs copied
+  verbatim, UTF-8 no BOM, LF) holding only the parameters its label reads, so Edit Label lists ten
+  parameters, not 3,000. The report lists these families as waiting for their label.
+- **Config.** `TagDeclaration` gains `Discipline` (row field 2) and `Params` (`Params: A B C` on the
+  declaring line). The four specialist rows carry their label parameters; a new universal row
+  declares `STING - Curtain System Tag` (Curtain Systems were tagged with no family to show it).
+- **Build sheet.** `docs/SPECIALIST_TAG_BUILD_SHEET.md` starts from the family the command makes and
+  drops the 2 mm type: since the ISO 3098 alignment (2026-09-27) no drawing type asks for 2 mm.
+- **Also corrected:** the confirmation dialog said created families got "the standard depth/style type
+  variants". They never did — Propagate Universal creates those; the text now says so.
+- **Tests** (`StingTools.Tags.Tests`, 4,191 passing): `DeclaredTagFamiliesTests` (parsing, merge,
+  masters excluded, size-switch names, parameter subset, and a data gate that every hand-built family
+  declares parameters that exist). Two of those fail against the previous config and pass now.
+  `DrawingTypeTagFamilyGateTests.CreatorFamilyNames` includes declared families as the runtime does.
+  Plugin build 0 errors / 0 warnings. **Not yet run in Revit.**
+
+#### Completed (TAGACC-16 / 17, 2026-09-29)
+
+- **TAGACC-16** the 28 remaining `Category.Name` LOOKUPS (DiscMap, known-category lists,
+  category filters across BIM Manager, scheduling, Excel link, legends, smart placement, data
+  exchange, placement hints) now use `GetCategoryName`. Display-only reads are left as they are.
+- **TAGACC-17** `DocumentReloadedLatest` runs the same deferred retry and duplicate repair as a
+  sync (`StingToolsApp.RetryAfterCentralRefresh`).
+
+#### Completed (TAGACC-12..15 and the Tag Rules settings button, 2026-09-29)
+
+- **Tag Rules button** (TAGGING tab, beside Batch Tag; dispatch tag `TagBehaviour`,
+  `Tags/TagBehaviourSettingsCommand.cs`). Shows, in plain words, what tagging does to existing
+  tags and flips each switch with one click: RETAG_MOVED_ELEMENTS, RENUMBER_ON_OVERWRITE,
+  AUTO_CORRECT_STATUS_FROM_PHASE, SEQ_LOCK_MODE. Writes only that key to the
+  `project_config.json` beside the model and applies it at once. The same switches are in
+  Project Cfg → View Full Configuration. Batch Tag's mode picker states the move behaviour and
+  offers "Overwrite all and renumber" for one run (the saved setting is restored afterwards).
+- **Settings were lost on save.** Project Cfg → Save and `TagConfig.SaveToFile` rewrite the
+  whole file and did not write the new keys, so saving reset them. Both now write them, and
+  they are in the known-keys list (they were logged as possible typos).
+- **TAGACC-13** worksharing lock: `Core/Storage/StingSeqLockStore` keeps SEQ counters in a
+  DataStorage element borrowed before any new number is allocated (see ROADMAP).
+  `TagWriteOutcome.Deferred` marks an element that waited; the auto-tagger re-queues it.
+- **TAGACC-14** 129 direct `Category.Name` reads now go through `GetCategoryName`.
+- **TAGACC-15** `SpatialNameCodes.ZoneFromDepartment`: an exact declared code in a room's
+  Department is that zone, one letter included.
+- **TAGACC-12** `StingTools.Revit.SmokeTests/TaggingAccuracySmokeTests.cs` (4 in-Revit tests)
+  and `docs/TAGGING_ACCURACY_TEST_PROTOCOL.md` (two-user steps). **Not run; plugin not
+  compiled** in this environment.
+
+#### Completed (TAGACC-1..11: the open tagging-accuracy findings, 2026-09-29)
+
+Closes every finding the tagging review left open (ROADMAP "Tagging accuracy").
+
+- **TAGACC-1 copies.** `BuildTagIndexAndCounters` / `BuildExistingTagIndex` record which
+  element owns each tag (the lowest ElementId) alongside the index. A complete tag held by a
+  newer element while the owner still holds it is a copy: `RunFullPipeline` clears its LVL /
+  LOC / ZONE (locked tokens kept) and SEQ, and `BuildAndWriteTag` gives it a new SEQ in every
+  collision mode, leaving the owner's tag in the collision index. Previously every run skipped
+  the copy as complete.
+- **TAGACC-2 worksharing.** After each sync to central the index is rebuilt; duplicate holders
+  are re-sequenced at once when the auto-tagger is on (elements owned by others skipped), or
+  reported in a dialog with the fix. The auto-tagger context is invalidated so its SEQ counters
+  include the other users' numbers.
+- **TAGACC-3 one fallback.** `PopulateAll` and `BuildAndWriteTag` both follow
+  `STING_TAG_TOKEN_POLICY.json` for LOC, ZONE and LVL. `DetectProjectLocOrNull` stops treating
+  "nothing found" as BLD1. A null policy fallback leaves the token blank and the tag refused.
+  The unresolved-LOC count is reported after each run; default counts use the recorded source.
+- **TAGACC-4 stable numbers.** Overwrite keeps each element's SEQ (normalised to the current pad)
+  where still unique; `RENUMBER_ON_OVERWRITE` restores renumbering. The format migration no
+  longer renumbers either.
+- **TAGACC-5 moved elements.** A change of host level (against `ASS_LVL_ELEM_ID_INT`), or a stale
+  flag with a room that now names another LOC / ZONE, re-derives those tokens and rebuilds the
+  tag, keeping the SEQ if unique; the stale flag is cleared. `RETAG_MOVED_ELEMENTS = false` opts out.
+- **TAGACC-6 localised Revit.** `GetCategoryName` returns the English name for the
+  `BuiltInCategory` when the localised name is not a known key (`Core/CategoryEnglishNames.cs`);
+  direct `Category.Name` reads in the tagging core use it.
+- **TAGACC-7 / 8 SYS.** Primary connector, then the category's domain, then non-auxiliary
+  service. Hydronic systems with a fluid temperature ≤ 15 °C are CHW, not HWS.
+- **TAGACC-9 / 10 codes.** Project `ZONE_CODES` and project level codes
+  (`_BIM_COORD/spatial_codes.json`) are recognised first. "Level 1a" → L01A, "Mezzanine 2" → MZ2,
+  "Roof Plant" → RFP, "Roof 2" → RF2.
+- **TAGACC-11 proximity.** Same level, plan distance, and only neighbour values that were
+  themselves derived.
+- Tests: `SpatialNameCodesTests` extended, new `CategoryEnglishNamesTests`. **Not compiled or
+  run** (no .NET SDK in this environment; expectations checked against a Python port). The
+  Revit-bound behaviour is untested in Revit — ROADMAP TAGACC-12.
+
+#### Completed (tagging accuracy review, 2026-09-29)
+
+Deep review of the tagging pipeline for anything that stops a tag being right. Fixed here;
+the findings that need a decision or a larger change are TAGACC-1..11 in ROADMAP.
+
+- **Level codes.** The rules moved to the Revit-free `Core/SpatialNameCodes.cs`
+  (`GetLevelCodeForLevel` calls it). "21st / 22nd / 23rd / 31st Floor" read as L01 / L02 /
+  L03 because they contain "1st" / "2nd" / "3rd", and "Twenty-First" as L01; ordinals are now
+  read as whole numbers. "Level -1" lost its sign and became L01, the same code as Level 1;
+  it is now B1. An unrecognised level name was passed through with spaces turned into "-",
+  the tag separator: the write sanitiser stored "RING-BEAM" as "RING" (so "Plant Deck East"
+  and "Plant Deck West" both became "PLANT"), and an Overwrite run built a nine-segment tag
+  and refused to write it. Passthrough codes are now letters and digits only.
+- **ZONE and LOC text matching.** Codes matched with `Contains`, so "Zone 12" / "Z012" were
+  Z01, "Wing Annex" was Z01, "BLD10" / "Building 12" were BLD1 and "Block AB" was BLD1. They
+  now match only as whole tokens (`SpatialNameCodes.ZoneFromText`, `LocFromTextFallback`).
+  Workset-name LOC detection now passes the document, so project-declared LOC codes are
+  recognised there too (it consulted only the corporate baseline).
+- **"Detected" was decided by comparing with the fallback.** `PopulateAll` treated a LOC of
+  "BLD1" and a ZONE of "Z01" as undetected because those are the fallbacks, so a room that
+  genuinely said BLD1 / Z01 could have its value replaced by a scope box or a neighbour's,
+  and a project whose policy fallback is not Z01 had the fallback recorded as a detected
+  zone (ZONE_SOURCE "Room"). New `SpatialAutoDetect.DetectLocSpatial` / `DetectZoneSpatial`
+  return null when nothing in the element's context names a code; `DetectLoc` / `DetectZone`
+  keep their signatures on top. The workset LOC scan in `PopulateAll` was unreachable (the
+  value it tested was never empty) and matched with StartsWith, so "EXTRACT FANS" would have
+  read as EXT; it was removed rather than revived. LOC_SOURCE / ZONE_SOURCE are rewritten on
+  Overwrite (they kept the first run's value).
+- **Stale detection and the pre-tag audit** used the same fallback-as-detection: an element
+  whose LOC came from a neighbour, a type override or a scope box was flagged stale for not
+  being in a room (and Batch Tag's stale fix would have reset it to BLD1), and the audit
+  predicted every element as "spatial-auto". Both now compare only a positive detection.
+- **Overwrite undid token locks and category overrides.** `RunFullPipeline` restores
+  `ASS_TOKEN_LOCK_TXT` tokens and applies `CATEGORY_TOKEN_OVERRIDES` / `CATEGORY_FORCE_SYS`,
+  then `BuildAndWriteTag`'s overwrite path re-derived DISC / LVL / SYS / FUNC / PROD and wrote
+  them over the top. They now win on that path too.
+- **Containers could disagree with TAG1.** `BuildAndWriteTag` wrote containers with
+  overwrite:false on the normal path, so a container holding an older value (a partial tag
+  from an earlier run, a SEQ re-sequenced for a duplicate) kept it; and `WriteContainers`
+  stamped the token hash even when a write was refused, so the stale container was marked
+  current and skipped from then on. Containers are now always rewritten when the tag is, and
+  the hash is stamped only when every container matches.
+- **Electrical panel "MAINS"** mapped fixtures on a "MAINS DB" to SYS=DCW; now only "MAINS
+  WATER" does.
+- Tests: `SpatialNameCodesTests` (levels, zones, LOC aliases, including every defect above),
+  linked into `StingTools.Tags.Tests`. **Not compiled or run here** — the .NET SDK download
+  is blocked in this environment; the expectations were checked against a line-by-line port
+  of the new logic. The Revit-bound changes are not exercised in Revit.
+
 #### Completed (tester kit: install, 90-day licences, smoke tests, 2026-09-28)
 
 A package testers can install without developer tools or administrator rights. The
@@ -25684,6 +26340,474 @@ every `GetString` read against the parameter's data type.
 - Promote Library's header comment still said families only in the target are always kept;
   it now describes the optional move to `_retired`.
 - Plugin builds; Tags tests and gates pass. Not run in Revit.
+
+#### Completed (MEP modelling and drawing production guide, branch `claude/mep-production-guide`)
+
+- **`GUIDES/MEP_DRAWING_PRODUCTION_GUIDE.md` rewritten** against `main` (it was a week old and
+  several of its facts had moved).
+  - **Part A, the fastest route:** the one-click "★ Set up drawing production", the wizard's
+    Drawing Production group and sheet-number policy, and area boxes / seeds.
+  - **Part B, modelling from DWG:** structural CAD Wizard, DWG → Model and the MEP Wizard, with
+    what each actually does and the fastest order from CAD.
+  - **Part C:** MEP modelling → data, by discipline, with exact button names, the workflow
+    presets and which commands run headless.
+  - **Part D:** a typical comprehensive MEP set, marked produced-by-type / tool-only / manual.
+  - Corrected on the way:
+    - wrong drawing-type ids (`plumb-drainage` → `plumb-drainage-A1-1to100`, …)
+    - "49" plan types is now 50
+    - three fire-protection types now exist
+    - scope-box fan-out is now the Scope Box Planner
+    - several button labels (`Tag+Combine`, `Token Conf`, `ISO Check`, `Valid`, `Heal TBs`)
+- **MODEL → "DWG Wizard" never worked.** It dispatched `StructuralDWGWizard` and `DWGToModel`,
+  tags no dock handler knows, so every run ended in "Unknown Command", and MEP drawings were
+  aimed at the walls-and-rooms converter. It now routes to `StrCADWizard`, `ModelDWGToModel`
+  and `Mep_CadWizard`.
+- **CAD Wizard Convert converted the wrong DWG** whenever a project held more than one. It
+  took `imports.First()`; it now uses the import picked in the dialog.
+- **ROADMAP:** CAD-1 (Convert still runs the legacy pipeline, so most dialog options, including
+  its dry-run tick box, are ignored), CAD-2, MDP-1 (medical-gas and four other placement packs
+  never load), MDP-2 (missing MEP drawing types), MDP-3 (`E / PLAN` routes to a section).
+
+**Then every logged gap was closed on the same branch (2026-09-30):**
+
+- **DWG modelling.** CAD Wizard Convert runs the full config pipeline on the picked DWG as one
+  undo step (every dialog option, real dry-run, one tagging pass); four pipeline bugs fixed on
+  the way (type duplication failed inside the conversion transaction, so size detection never
+  created a type; post-steps ran with no transaction; dry-run wrote to the model; connection
+  synthesis unwired). Pick Wall / Column / Beam size from what they measure (`DwgPickGeometry`).
+- **Drawing types.** 11 MEP types (data / comms, security, containment, emergency lighting, fire
+  alarm schematic, CHW / LTHW pipework, HVAC schematic, water supply, fire riser, services
+  section, services detail) and `elec-sld-A1-NTS`; `E / PLAN` → power plan (JSON and fallback).
+  The templates step creates every `viewTemplateName` the types name, from temporary base views
+  when the model has none (`DrawingTemplateCatalogue`, `TemporaryBaseViews`).
+- **Production.**
+  - "Duplicate as Dependent" works (`DependentViewPlanner`).
+  - The producers, Renumber, Heal TBs and Panel_PlaceOnSheets run in workflows with `params`.
+  - "⚡ Produce & Export" never produced anything: its production phase had no Transaction.
+  - Presets report instead of popping dialogs (`PresetDialog`).
+  - New presets `MEPDrawingSetup`, `MEPDrawingProduction` (route chosen by `has_area_boxes` /
+    `no_area_boxes` / `has_sting_boxes`) and `MEPPreIssue`.
+  - Match lines pair the same drawing type and level, work for overlapping and turned area
+    boxes, and skip seed / building boxes (`MatchLineGeometry`).
+  - Sync Styles and re-runs keep a view's scope-box crop (`ViewContextTag`).
+  - SLD and riser views go on stamped sheets; panel circuit schedules get their own sheets
+    (AutoSheets).
+  - The wizard's views and sheets and the HVAC "Per-level + sheets" go through
+    `DrawingProducer`.
+  - Produce & Export option 1 asks which types to produce.
+  - `STING_SCOPE_BOX_TAG_TXT` is registered; `sync_csv_from_txt.py` takes a new row's category
+    from its group.
+- **Placement / zones / wizard.**
+  - The medical-gas pack is registered, with clinical-only room filters (the healthcare
+    bedhead trunking too).
+  - `PlacementPackRegistry` names every pack left out and why, and a test fails on an
+    unlisted one.
+  - "Run Wall Chase" finally loads its rule.
+  - Medical-gas outlet buttons were added.
+  - `STING-ZONE::` boxes set ZONE.
+  - The wizard offers short codes for level names with spaces, and renames scope boxes to
+    `STING-ZONE::` / `STING-LOC::` names only.
+- **Seeds.**
+  - The seed model read `"instance"` while all 33 seed files write `"isInstance"`, so every
+    seed parameter was built as instance. It now reads both. 58 catalogue parameters become
+    type parameters; 3 that code writes per element stay instance. A strict test fails on any
+    seed key the model does not bind.
+  - SEED-1: ten parameter names corrected to their registered names (`ASS_TAG_1` →
+    `ASS_TAG_1_TXT` in all 33 seeds, the ELC panel / photometric keys, `LTG_DIMMABLE_TXT`, …),
+    with a test that every shared seed parameter is registered or allow-listed.
+  - `followsType` + `SeedTypeSwapUpdater`: a type swap restamps type-defining instance values
+    unless the user typed their own.
+  - `renamedFrom` migrates renamed seed types (MG-2) under the same rule.
+- **Production, second pass.**
+  - Views and sheets are counted only when their transaction commits.
+  - The setup chain (text / dimension styles, view templates, production setup, match lines)
+    reports through `PresetDialog`, including on failure, so a preset never stops on a dialog.
+  - The per-level default makes each modelled discipline's routed plan type on the levels where
+    that discipline has elements (`RoutedMepPerLevel`), not every M/E/P/FP/MG type everywhere.
+  - Area boxes are made even when no plan exists yet.
+  - Pre-flight fails only on types that are in use (stamped or routed); unused broken types are
+    listed, not blocking (`PreflightScope`, 4 tests).
+- **Diagrams.**
+  - Fire alarm, earthing, LPS, MGPS and panel door diagrams, and the plumbing supply and drainage
+    schematics, are placed on the sheet type their routing names (`DrawingRouteRequests`,
+    falling back to the shipped id). They draw only from what is modelled; the LPS and earthing
+    diagrams no longer invent placeholder content.
+  - They are in `MEPDrawingProduction` and, new, on buttons: Electrical panel → SLD →
+    SCHEMATICS, and Plumbing DOCS "Supply Schematic". Before this only "Drainage Schematic" had
+    a button; the panel door diagram could not be reached at all.
+  - The supply schematic draws domestic cold water systems only (it drew any network).
+  - Drainage "Named system…" lets the user pick the system (it took the first one).
+  - Panel schedules are routed and placed on their own sheets.
+- **Issue.** Revision issue takes the STING-stamped sheets when there are no clouds yet, never
+  issuing a revision with no sheets; Produce + Export records its PDFs in the document register
+  and exports only sheets carrying the current revision; transmittals run in a preset
+  (`params.suitability`, default S3).
+- **Medical gas.** Pack rules name their seed and type (`PlacementRule.SeedId`), so the pack
+  places the STING outlet seed's types with the gas stamped.
+- ROADMAP CAD-1, CAD-2, MDP-1..3, MG-1, MG-2, SEED-1 closed.
+
+Build 0/0; Tags.Tests all green; `run_ci_gates.py` 0 failed. Everything new is Revit-bound where
+it touches the model and has not been run in Revit; the guide's Part E lists what to check.
+
+#### Completed (Drawing production review-and-fix loop, branch `fix/drawing-review`, PR #1021)
+
+A review of #1018 in four areas (performance, accuracy, consistency, integration), then a
+research-fix loop over all of drawing production. Findings DTW-1..81 and their decisions are in
+`docs/WORKLOG_DRAWING_TYPES.md`; items still open are in ROADMAP.
+
+- **Parameter bindings (DTW-55..59).** This was the most serious finding. The spec binds `<ALL>`
+  parameters to the core category set, which has Sheets but not Views or Lines, so every
+  drawing-type and context stamp written to a view did nothing.
+  - Production found its earlier views through those stamps, so each re-run made duplicates.
+  - Fixed: view stamps now bind to Views (and Sheets where written there), match-line keys to
+    Lines, and `TAG_SEG_MASK_TXT` is bound.
+  - The 49 AEC filters whose rule parameters did not reach their categories now do.
+  - New gate `tools/check_drawing_bindings.py`.
+- **Schematics.**
+  - Drainage and supply schematics draw only what is modelled: real stacks and vents, levels
+    from the model, and a supply source that is a meter, tank or pump; lines are counted only
+    when drawn.
+  - Electrical diagrams replace their own view on a re-run (`SchematicViewFactory`).
+  - Boards are named one way (`BoardNaming`), and door-diagram sheets are keyed by element id.
+  - The MGPS and LPS schematics no longer scan every element in the model.
+  - Arc-flash and LPS-coverage views now have drawing types.
+- **Presets.**
+  - TagAndCombine, the panel checks, placement, auto-drop, the electrical calculations,
+    sprinkler hydraulics, BOQ and COBie run unattended with step params
+    (`PresetStepInputs`).
+  - A missing input fails the step with the reason instead of opening a dialog or inventing a
+    value.
+- **Revision issue.**
+  - Clouds drawn on a sheet are found, and a step's `sheets` param wins.
+  - AutoRevisionCloud takes a `baseline` param.
+  - Issued counts depend on the commit status.
+- **QA tools (DTW-2..19).**
+  - Managed templates pick up pack edits, including inherited overrides.
+  - Sync Styles heals sheets and re-applies only views that drifted.
+  - Title-block writes no longer touch sheet numbers, and honour type-level locks.
+  - Renumber keeps ISO identifiers; ISO-from-tag goes through `SheetNumbering.Apply`.
+  - Caches are invalidated on reload; title-block revision and suitability come from the
+    sheet.
+- **Producers (DTW-20..31, 40..54).**
+  - The production dialog's options now all work or are removed.
+  - View and sheet identity is keyed on level, room and box ids, so renames no longer
+    duplicate.
+  - The ISO policy uses ISO level codes and drops the frozen `-S2-P01`.
+  - Sections and 3D views follow their scope box.
+  - Exterior and interior elevations reuse their views on re-run.
+  - Match lines move and prune with their boxes.
+  - Per-level MEP production sees linked models.
+  - The legacy scope-box producer delegates to the main one.
+- **UI (DTW-32..38).** Tooltips match behaviour; there is one scope-box producer button; the
+  Setup Wizard's dependents, sections and elevations go through drawing-type production.
+- **Performance.** Match-line sweep cache, single-pass MEP presence, a tag-symbol index, cached
+  placement rules, and O(1) pipe-pressure lookup.
+- **Gates.**
+  - `binding-spec-drift` was failing on main (#1019 changed the registry without regenerating
+    the views); fixed.
+  - The lying-catch sweep counts `PresetDialog` as reporting (baseline 151 → 145).
+  - The parameter contract drops `STING_SCOPE_BOX_TAG_TXT`.
+
+Later rounds on the same branch (DTW-82..145):
+- **Data (DTW-60..77, 89).**
+  - `titleBlockParams` use the real family parameters, with aliases for the old labels.
+  - Templates are chosen per view kind.
+  - Missing styles are created.
+  - `* * SECTION/ELEVATION` routes added.
+  - ISO patterns no longer freeze suitability and revision.
+  - `STING_PLACER_*` and placed-viewport marks bind or move to Extensible Storage.
+- **Annotation (DTW-83..86, 114, 130, 140).**
+  - Rooms, spaces and areas get spatial tags.
+  - Linked elements and grids are annotated.
+  - Rotated grid chains work.
+  - MEP run chains cross fittings.
+  - A re-run annotates what was modelled since, without doubling.
+- **Export (DTW-87, 88, 135, 137, 139).**
+  - Every single-sheet PDF goes through one routine and is named like the Export Centre.
+  - Stale earlier PDFs are never counted.
+- **Planner and boxes (DTW-90..93, 132, 143, 144).**
+  - Levels are kept by id, and re-plans keep boxes in place.
+  - Turned LOC boxes are tiled in their own frame.
+  - One name grammar for all boxes; rejects are reported.
+- **Numbering (DTW-94, 96, 100, 105, 116, 117, 129, 133, 134, 136, 138).**
+  - One ISO level map: declared codes win; SSL and datum levels share a storey (Building Story flag).
+  - Spool, batch and auto-number sheets follow the shared numbering paths.
+  - `{vol}` carries the building.
+  - Heal and the sheet stamp agree with the number.
+- **Production (DTW-95, 99, 103, 106..110, 122).**
+  - Per-level production skips only pairs a `STING::` box covers.
+  - Legacy sheet matches check the level.
+  - Nested and cross-document batches keep their caches.
+  - Skip-empty-levels sees links.
+- **Schematics (DTW-111, 119..121, 124, 128).** Drainage stacks must cross a level; one view per
+  schematic; fit to the sheet; labels don't collide.
+- **Placement (DTW-112, 113, 131).** DWG fixture placement is idempotent per level and builds the
+  seeds it needs.
+- **Gates.** The lying-catch baseline ratcheted to 144.
+
+Build 0/0; Tags.Tests 5,080; `run_ci_gates.py --quick` 36/36; drawing-type checksums OK.
+Nothing has been run in Revit; the worklog lists the checks.
+
+#### Completed (Drawing production round 8, the deeper pass, branch `fix/drawing-review-2`, PR #1040)
+
+Round 8 of the drawing review loop, findings DTW-149..214; details and the Revit checks are in
+`docs/WORKLOG_DRAWING_TYPES.md`.
+
+- **View graphics.**
+  - Managed style packs now control V/G overrides, filters, worksets, links and view range. Before,
+    they released them, so produced views got none of the packs' graphics.
+  - The structural filter enum values were wrong (concrete and steel were swapped, among others);
+    every enum rule is now pinned to its named member by a test.
+  - "Solid fill" now resolves and a colour with no pattern draws solid; a missing pattern is warned.
+  - Filters store a definition hash and are rebuilt in place when it drifts.
+  - CSV view filters no longer widen to whole categories.
+  - Preset VG applies subcategories and every field.
+  - Tight and room-boundary crops measure model elements only.
+- **Title blocks.**
+  - Families take the nearest base's template, so A0/A2/A3 no longer build from A1.
+  - Cover and clarification families have their own drawables.
+  - Fit-to-slot only coarsens the type's scale, adds an annotation margin, and warns on overflow.
+  - Schedules anchor at the slot's top-left.
+  - Family swaps and title-block writes honour every lock.
+  - The revision table is never duplicated on the master path.
+  - NONBIM mode is reachable.
+  - Sheet counters seed per discipline and volume.
+- **Authoring.**
+  - The drawing-type editor no longer erases saved project style packs.
+  - The Excel round-trip imports the shipped catalogue with zero changes and keeps every routing
+    predicate.
+  - Overrides are written atomically and never after a failed load.
+  - The newer of file and ES override wins.
+  - Clone ids are unique, and presets report save failures.
+- **Edge cases.**
+  - Worksharing: views, sheets and Project Information are pre-flighted and borrowed; a refused
+    item rolls back quietly with a report line instead of a modal.
+  - Production shows progress and honours Escape.
+  - Restore after undo is safe.
+  - Presence scans ignore secondary design options and demolished elements.
+  - Converting to the ISO policy keeps issued sheets unless asked.
+  - Sheets are created only once a view exists.
+  - Fitted scales are kept on refresh.
+  - Moved viewports are left where the user put them.
+  - `replaces` adopts views and sheets under a former id.
+  - A scope box that misses its level fails the item.
+  - New views get a phase filter.
+  - Generated sheet names refresh after a level rename unless edited by hand.
+
+Build 0/0; Tags.Tests 5,367; `run_ci_gates.py --quick` 36/36; checksums OK. Not yet run in Revit.
+
+#### Completed (Drawing production round 9, convergence, branch `fix/drawing-review-3`)
+
+Round 9 of the drawing review loop: a convergence review of round 8, with the merge seams between
+its five parallel branches fixed. Findings DTW-215..227; details are in
+`docs/WORKLOG_DRAWING_TYPES.md`.
+
+- **Managed V/G seams.**
+  - MEP system colours now go to the template when it controls filters (one helper serves all
+    three MEP paths).
+  - Preset VG under such a template is reported as masked, not counted.
+  - Packs that name no phase filter no longer control it, so new views keep "Show Complete".
+- **Worksharing.**
+  - A colleague holding Project Information no longer stops a run or gets borrowed up front.
+    Items that reuse sheets proceed; items needing a new number are refused individually.
+  - Pack templates and filters, including material-class filters, are pre-checked so an owned one
+    skips the item instead of failing its commit.
+  - Callers outside the production runner now roll back a refused item.
+- **Scale and names.**
+  - Sync Styles keeps production-fitted scales, and drift no longer flags them.
+  - Pre-round-8 sheet names are recognised, so they refresh after a level rename.
+  - Renumber and new sheets keep the legacy number shape for long, digit-ending level names.
+  - A failed sheet creation releases its counter.
+- **Verified.** A pack re-sync keeps the system filters MEP coordination added (source-guard
+  tests).
+
+Build 0/0; Tags.Tests 5,530; `run_ci_gates.py --quick` 36/36; checksums OK. Not yet run in Revit.
+
+#### Completed (Drawing production: open items closed, branch `fix/drawing-review-4`)
+
+- **DTW-102: linked MEP runs are dimensioned.** Run chains and grid drops walk loaded links
+  through fittings, transform into host coordinates, and reference linked geometry with
+  `CreateLinkReference`. They are stamped `link:<instance>/<element>` so re-runs skip them. A line
+  Revit refuses is counted and reported, never skipped silently.
+- **DTW-228.** A pack with filters disabled now disables only its own filters. MEP system,
+  Visibility Center and user filters are untouched.
+- **DTW-82: in-Revit Self-Test.**
+  - New command `DrawingTypes_SelfTest` (DOCS → DRAWING TYPES → Self-Test, also usable as a
+    preset step). It runs ten groups of checks on the open model inside a transaction group that
+    is always rolled back: bindings incl. Lines, the stamp round-trip, production idempotency,
+    managed V/G, AEC filters Revit accepts, solid fill, title-block size and schedule-in-slot,
+    both sheet-number policies, worksharing pre-flight, match-line idempotency and crop
+    collection.
+  - Output: PASS / FAIL / SKIP / INFO, with a CSV under the Validation route.
+  - Manual checks are in the new `docs/DRAWING_REVIT_TEST_SCRIPT.md`.
+
+Build 0/0; Tags.Tests 5,626; `run_ci_gates.py --quick` 36/36; checksums OK.
+
+
+#### Completed (Complete Guide review: workflow gates and stale facts, branch `claude/adoring-gates-hxmdln`)
+
+Reviewed `docs/StingTools_Complete_Guide.html` (Phase 174 baseline) against the code.
+
+- **Workflow step gates the guide documented now work.** `requiresPhase`, `requiresMinElements`,
+  `requiresIssueCount`, `onWeekday`, `afterTime` and `beforeTime` were documented but bound by
+  nothing, so Newtonsoft dropped them and the step always ran. They are now `WorkflowStep`
+  properties, evaluated by the new Revit-free `Core/WorkflowStepGates.cs` and called once per
+  step by `WorkflowEngine`. A value that cannot be read (an unknown day, a time that is not
+  HH:mm) skips the step and names the value.
+- **`minElementCount` / `maxElementCount` gate every step.** They were tested only inside the
+  `condition` block, so the two shipped steps that set them with no condition
+  (MorningHealthCheck step 7, WeeklyDataDrop step 5) ran on any model, and only the pre-flight
+  check mentioned them. Now evaluated by `WorkflowStepGates` for every step.
+- **Tests.** `StingTools.Tags.Tests/WorkflowStepGatesTests.cs`, including one that loads every
+  shipped `WORKFLOW_*.json` and asserts each `minElementCount` step is gated.
+- **`WORKFLOW_PlumbingDesign.json` loads again.** Two steps wrote `condition` as an object
+  (`{"type": "hasSupplySystem"}`, `{"type": "hasPumpElement"}`). `Condition` is a string, so
+  the engine's load threw, logged one warning and dropped the whole preset. Neither name is a
+  condition the engine evaluates; both steps are optional; the two keys are removed. A new test
+  parses every shipped preset the way the engine does.
+- **Guide corrected where it contradicted the code.** Counts (1,700+ commands, 10 tabs, 114
+  drawing types, 143 routing rules, 42 style packs, 287 filters, 3,668 shared parameters, 182
+  container parameters in 33 groups, 303 formulas); the step-condition table now lists the keys
+  `WorkflowStep` binds; the CDE table follows `Iso19650Suitability` (S0 / S1–S7 / A, B, CR /
+  AB, AR); Set SEQ Scheme is numeric or alphabetic, not a grouping choice; the auto-tagger
+  switch is on SETUP; the status-line format; panel schedule templates are editable; deploy via
+  `deploy.bat` plus the manifest check; Tag Rules and the Batch Tag renumber option added.
+- **`elec-riser-A2-1to100` never existed.** The shipped type is `elec-riser-A3-1to200` (A3,
+  1:200, `STING_TB_SHEET_A3`); the guide, CLAUDE.md and six docs named the other id, so a
+  `STING::elec-riser-A2-1to100::…` scope box resolved to nothing. Docs corrected.
+
+Not compiled here (the .NET SDK download is blocked in this sandbox); CI builds and runs the tests.
+Not yet run in Revit.
+
+#### Completed (KUT: the owner pack's project_config.json is read, branch `claude/kut-fix2-project-config-overlay`)
+
+- **The KUT pack's `project_config.json` was never read.** The pack deploys it to
+  `<project>/_BIM_COORD/` with the other overlays, but TagConfig only looked beside the `.rvt` and in
+  the plugin data folder. A deployed KUT project therefore tagged on the built-in defaults: building
+  codes `BLD1 BLD2 BLD3 EXT` (no Grounds, Utility or Guard House) and sequence numbers not grouped
+  per building. The smoke test passed, because it checked only that the file was present.
+- **New `Core/ProjectConfigLocator`** (Revit-free): beside the model first, then the project overlay
+  (`_BIM_COORD/project_config.json`, consolidated or legacy sibling, via
+  `ResolveProjectOverridePath`). Used on document open and by Project Cfg (ConfigEditor).
+- **A shadowed overlay is reported, not resolved.** When both exist and differ, the copy beside the
+  model wins and a warning names both. Project Cfg shows the source and the shadowed file. The copy
+  beside the model may be a deliberate edit, or the auto-tagger having persisted the defaults before
+  the overlay was read; only a person can tell which. Save still writes beside the model.
+- KUT smoke test step 2 now has an observable check: after reopening, Project Cfg must show the
+  overlay as the source and Locations `BLD1`–`BLD6`, `EXT`.
+- `ProjectConfigLocatorTests` (6), including that the shipped KUT overlay carries all six buildings.
+
+Build 0/0. Not run in Revit. Other readers of `project_config.json` keys the KUT pack does not set
+(SLD sync, handover mode, scale tiers, symbol auto-place) still read only beside the model.
+- **The KUT overlay now sets `LOC_CODES_EXTRA`** as well. Federation review and the building-aware CDE
+  folders read only that key (base BLD1–BLD3 + EXT + XX plus the extras), so they did not know
+  Grounds, Utility or Guard House. All three LOC keys now carry the same seven codes, as the
+  Modelling Playbook requires; the shipped-overlay test checks all three (red without the new key).
+
+#### Completed (KUT mobilisation: no second BEP, and no project reading another project's BEP, branch `claude/kut-fix4-mobilisation-bep`)
+
+- **`WORKFLOW_KUT_Mobilisation.json` no longer runs `GenerateBEP`.** That deprecated alias opens the
+  in-Revit BEP wizard, which registers a BEP spreadsheet at S3 in the CDE document register beside
+  the generated KUT BEP (`KUT-SMB-ZZ-ZZ-RP-Z-0001`). Four steps now. The description's "months 1-2"
+  is corrected to M0–M1, as the playbook states.
+- **Create BEP no longer writes `project_bep.json` into the plugin data folder.** That folder is
+  shared by every project on the machine, and the file there is the shipped sample, which the
+  wizard overwrote with the last project's codes.
+- **Three readers used that shared file as if it were this project's BEP.** The deliverable tracker
+  marked "BIM Execution Plan" Complete on every project (the sample always exists), and the BREEAM
+  assessor awarded Man 01 credits on every project from it. Both now read the project's own BEP.
+  Validate BEP no longer falls back to it; with no project BEP it says so and names the expected
+  path.
+- **Validate BEP reads the wizard's format.** It read the allowed-code lists only at the top level,
+  while Create BEP writes them under `allowed_codes`, so a wizard-made project BEP always reported
+  "no allowed code lists". This is why the shared copy existed. It now reads either.
+- `ProjectBepLocationTests` (5): a source guard that no plugin line locates `project_bep.json` in the
+  data folder (case-insensitive, since the wizard's write used a local `dataPath`), a theory pinning
+  the guard to the four removed shapes, and a check that the KUT mobilisation preset has no BEP
+  step. Red on the previous code (3 offending lines plus the step), green now.
+
+Build 0/0. Not run in Revit.
+
+#### Completed (KUT pack: stale container examples, and a gate check that had gone vacuous, branch `claude/kut-fix6-stale-pln-example`)
+
+- **Playbook section 4.1** printed `KUT - PLN - 01 - GF - M3 - A - 0001`, gave the originator example
+  as `PLN` and the role length as "1 to 2". It now renders the example originator (`SMB`) and both
+  lengths from `tools/kut_naming.py`. The open-item callout no longer offers to widen originators
+  to three to six characters, and names the Lead Appointed Party as the register's issuer.
+- **A sheet typed as a schedule.** Playbook 4.8 gave the ground-floor GA sheet `…-SH-A-0100` and BEP
+  table 4.x gave "Sheet" `KUT-…-SH-A-0100`. `SH` is a schedule; both are now `DR`.
+- **The BEP disagreed with the MIDP on the MIDP's own reference.** BEP 15.5 allocated the MIDP,
+  RACI and level register as `SC-Z-000n`, a withdrawn type; the MIDP calls itself `SH-Z-0001`.
+  Now `SH`.
+- **The gate's reference check had stopped checking.** `check_references` matched only
+  `KUT-PLN-…`, so after the PLN → SMB rename it found nothing and passed. It now matches any
+  originator of the convention's length, and accepts a reference the MIDP allocates to a planned
+  document (`RP-Z-0005`).
+- **New gate check `check_container_examples`.** Every container name a generated document prints,
+  hyphenated or spaced, must use a valid type and role and the example originator or a
+  placeholder; a table row describing a sheet or drawing must use `DR`. It fails if it finds no
+  container names at all. Run against the previous documents it reported seven findings: PLN, the SH
+  sheet, the three SC references, and two dangling-reference findings.
+- `GUIDES/KUT_PROJECT_DELIVERY_PLAYBOOK.md` examples and `docs/INDEX.md` (paths into
+  `KUT_DOCS_WORKING/issued/`, `SMB` references, all five documents, DRAFT status) corrected.
+
+Gate: 146 assertions, OK. Only the BEP and playbook regenerated; the others are byte-identical.
+
+#### Completed (KUT: element discipline codes are their own list, not the container roles, branch `claude/kut-fix3-asset-discipline-codes`)
+
+- **The KUT owner-standards audit rejected what the tagging writes.** `discipline-code-valid` checks
+  the element tag's discipline field, and its list was the ISO 19650 container role codes
+  (A C E I M P Q S W X Y). The tagger writes FP (sprinklers, fire alarm devices, fire-protection
+  pipework), LV (data, communications, security, audio-visual) and G (generic models, specialty
+  equipment, model groups), so every one of those elements failed the audit at Deliverable B, C and
+  every gate audit, and the asset tags handed over would carry codes the pack called withdrawn.
+- **Decision: separate lists, as the pack already does for volume `01` vs location `BLD1`.** ISO 19650
+  defines the container role (the discipline of the organisation that produced the file) and no
+  element code. `tools/kut_naming.py` gains `ASSET_DISCIPLINES` (A S M E P FP LV G), each with the role
+  it is normally issued under (FP and LV under Y; G under whichever model it is in), as guidance only.
+  The tagger is untouched, so no other project changes.
+- `tools/build_kut_owner_standards.py` derives the rule's list from `ASSET_DISCIPLINES`, and its
+  self-check now asserts FP, LV and G are rejected as container roles. Rule descriptions rewritten;
+  the sheet rule's stale "role is one or two characters (FP, LV)" note is gone.
+- BEP 4.2.2, playbook 4.7 and Document Control Standard 2.4 state the separation and carry the
+  element-discipline table. Two stale statements in the same passages were corrected: the BEP said an
+  element code is "one of the eight" roles (there are eleven), and the Document Control Standard said
+  interiors issue under A and cost under Z, while its own role table lists I and Q.
+- The document gate holds the rule to `ASSET_DISCIPLINES` and refuses a container-only role (Z) in it.
+- **Non-circular test.** `KutElementDisciplineTests` reads the tagger's category map from
+  `TagConfig.Defaults.cs` and calls `CategoryTokenDefaults.SystemAwareDisc`, and requires the KUT rule
+  to accept every code they can produce (healthcare-only H/MG/RP excluded) and to allow nothing they
+  cannot. All three failed on the previous overlay. `KutSheetPatternTests.EveryAuthorisedDisciplineCodeIsAValidRole`
+  encoded the withdrawn premise and is replaced by `ElementOnlyDisciplineCodesAreNotContainerRoles`.
+
+Gate OK (100 assertions); overlay `--check` current; 37 KUT tests pass. Not run in Revit.
+- **The hand-edited KUT sources were only half-migrated, though the README called them corrected.**
+  The Modelling Playbook used the old building codes `TE`…`GH` throughout, including the step that
+  puts them into `project_config.json` (contradicting the shipped `BLD1`–`BLD6` overlay). The
+  Manager Playbook used `KUT-PLNS-TE-…`. The Managing Playbook and Numbering Convention listed roles
+  `F` (Facilities Manager in the standard) and `L` (Landscape Architect), and types `DC`/`BQ`/`TR`.
+  All corrected per `KUT_NAMING_MIGRATION_MAP.md`: element tags `BLD1`–`BLD6`/`EXT`, container
+  volumes `01`–`06`/`00`/`ZZ`, NA.3 roles, NA.2 types, and the element-discipline split. The
+  migration map now says `FP`, `LV` and `G` stay valid as element codes, and records that it and
+  `kut_naming.SHEET_BANDS` disagree on number bands `8` and `9` (a kickoff decision, not changed).
+- **New gate check `check_hand_edited_sources`** reads `KUT_DOCS_WORKING/source/` (migration map
+  exempt) and fails on a retired building code or a four-character originator. 131 findings on the
+  previous sources, 0 now. Added to the gate's CI path filter.
+- **One sheet-banding proposal, not two.** `kut_naming.SHEET_BANDS` put 3D views in band `8` and
+  reserved `9`; the site convention (migration map, Numbering Convention) follows the US National
+  CAD Standard: `6` schedules and diagrams, `7`/`8` user-defined, `9` 3D. The pack now follows the
+  NCS order. Banding stays "proposed, confirm at kickoff" (BEP 15.2). The gate compares the 3D band
+  across the pack and both hand-edited tables; red on the previous `SHEET_BANDS`.
+- **Internal BIM Manager playbook (.docx) corrected and now checked (MOB-7, partial).** Part I item 5
+  still advised the four-character `PLNS` and widening the originator rule; the Week 1 decision and
+  the risk row still framed originator length as open; the overlay steps listed four of seven files
+  and omitted `project_config.json`. Eight paragraphs edited in place (formatting untouched; Word
+  opens it). `check_hand_edited_sources` now reads the .docx too; red on the previous file.
+- **The Numbering Convention is a superseded working note, and says so.** It claimed document
+  number `RP-Z-0004`, which the Mobilisation Information Request also carries, and the Managing
+  Playbook called it "the authoritative source" although the issued Document Control Standard
+  (`RP-Z-0003`) states that it supersedes it. Its header and both Managing Playbook references now
+  point at the Document Control Standard. In the project folder its June `.docx` was retired.
 
 #### Smoke test for the tag library (2026-09-29)
 

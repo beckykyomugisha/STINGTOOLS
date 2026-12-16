@@ -59,7 +59,7 @@ namespace StingTools.Commands.Panels
                 .ToList();
             if (circuits.Count == 0)
             {
-                TaskDialog.Show("STING Circuit Check", "No power circuits connected to a board were found.");
+                PresetDialog.Show("STING Circuit Check", "No power circuits connected to a board were found.", ref message);
                 return Result.Cancelled;
             }
 
@@ -85,6 +85,7 @@ namespace StingTools.Commands.Panels
                 catch (Exception ex) { StingLog.Warn($"Check view scope: {ex.Message}"); colourView = false; }
             }
 
+            TransactionStatus status;
             using (var tx = new Transaction(doc, "STING Circuit Compliance Check"))
             {
                 tx.Start();
@@ -113,8 +114,10 @@ namespace StingTools.Commands.Panels
                             catch (Exception ex) { StingLog.Info($"Check colour {el.Id}: {ex.Message}"); }
                         }
                 }
-                tx.Commit();
+                status = tx.Commit();
             }
+            // A rolled-back run kept no verdict and no colour; never report them as written.
+            bool kept = status == TransactionStatus.Committed;
 
             string xlsx = WriteWorkbook(doc, rows);
 
@@ -127,13 +130,16 @@ namespace StingTools.Commands.Panels
                  .MetricError("Failing circuits", fail.ToString())
                  .MetricHighlight("Fully verified OK", full.ToString())
                  .MetricWarn("Unverified (no failure, but not every rule could run)", partial.ToString())
-                 .Metric("Written to " + CheckParam, written.ToString(),
+                 .Metric("Written to " + CheckParam, ElecWriteReport.Kept(written, kept).ToString(),
                          unbound > 0 ? $"{unbound} circuit(s) lack the parameter — run Load Params" : null);
+            if (!kept)
+                panel.MetricError("Transaction", ElecWriteReport.Landed("verdict(s) written", written, false, status.ToString()),
+                                  "the results below were worked out but nothing was kept in the model");
             if (writeFailed > 0)
                 panel.MetricError("Writes refused", writeFailed.ToString(), "see the STING log");
             panel
-                 .Metric("Devices coloured red", coloured.ToString(), colourView ? $"in '{view.Name}'" : "open a plan to colour devices")
-                 .Metric("Devices cleared (no longer failing)", cleared.ToString());
+                 .Metric("Devices coloured red", ElecWriteReport.Kept(coloured, kept).ToString(), colourView ? $"in '{view.Name}'" : "open a plan to colour devices")
+                 .Metric("Devices cleared (no longer failing)", ElecWriteReport.Kept(cleared, kept).ToString());
             if (fail > 0)
             {
                 panel.AddSection("FAILURES");
@@ -153,8 +159,9 @@ namespace StingTools.Commands.Panels
                  .Text("Iz: " + IzSummary + ". VD from CALCS → Recalculate All. PSC from CALCS → Calculate Fault Levels.")
                  .Text("Device Icn: from the family's Short Circuit Rating. Where a family has none, a typical 6 kA (MCB ≤ 63 A) / 16 kA (MCCB) is shown for guidance only — never as a pass or a fail.")
                  .Text(string.IsNullOrEmpty(xlsx) ? "Workbook not written — see the STING log." : "Workbook: " + xlsx);
-            panel.Show();
-            return Result.Succeeded;
+            // Modal outside a preset; inside one the report goes to the log and the step message.
+            PresetDialog.Show(panel, ref message);
+            return kept ? Result.Succeeded : Result.Failed;
         }
 
         private const string IzSummary = "the tabulated It of the cable recorded on the circuit (method, insulation, cable type, stamped when a size is applied); without a complete record, the highest It for the size in any shipped copper table. Both at 30 °C, ungrouped, so a pass leaves derating unchecked";
@@ -340,7 +347,7 @@ namespace StingTools.Commands.Panels
                     .Where(v => !v.IsPanelScheduleTemplate()).ToList();
             if (views.Count == 0)
             {
-                TaskDialog.Show("STING Phase Balance", "No panel schedules found. Run PNLS → ⚡ Batch Create Schedules first.");
+                PresetDialog.Show("STING Phase Balance", "No panel schedules found. Run PNLS → ⚡ Batch Create Schedules first.", ref message);
                 return Result.Cancelled;
             }
 
@@ -354,18 +361,38 @@ namespace StingTools.Commands.Panels
                     : $"• {p.Name}: {p.Plan.BeforeImbalancePct:0.#} % → {p.Plan.AfterImbalancePct:0.#} % with {p.Plan.Moves.Count} move(s)"));
             if (todo.Count == 0)
             {
-                TaskDialog.Show("STING Phase Balance", "Nothing to move.\n\n" + preview);
+                PresetDialog.Show("STING Phase Balance", "Nothing to move.\n\n" + preview, ref message);
                 return Result.Succeeded;
             }
-            var ask = new TaskDialog("STING Phase Balance")
+            string question = $"Move {todo.Sum(p => p.Plan.Moves.Count)} circuit(s) to balance {todo.Count} board(s)?";
+            const string rules = "Only single-pole, unlocked circuits move, into empty slots. " +
+                                 "Circuit numbers follow the slot. Lock a slot in the panel schedule to keep a way fixed.";
+            if (PresetDialog.Quiet)
             {
-                MainInstruction = $"Move {todo.Sum(p => p.Plan.Moves.Count)} circuit(s) to balance {todo.Count} board(s)?",
-                MainContent = preview + "\n\nOnly single-pole, unlocked circuits move, into empty slots. " +
-                              "Circuit numbers follow the slot. Lock a slot in the panel schedule to keep a way fixed.",
-                CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No,
-                DefaultButton = TaskDialogResult.No,
-            };
-            if (ask.Show() != TaskDialogResult.Yes) return Result.Cancelled;
+                // Nobody can answer the Yes/No inside a preset (it defaulted to No, so the step
+                // always came back Cancelled). Moving circuits renumbers them, so a preset moves
+                // only when its step says so (params.apply = "true"); otherwise the plan is the
+                // step's result.
+                if (!IsTrue(WorkflowEngine.StepParam("apply")))
+                {
+                    PresetDialog.Show("STING Phase Balance",
+                        "Plan only — nothing moved (set the step's params.apply to \"true\" to apply it).\n\n"
+                        + question + "\n\n" + preview, ref message);
+                    return Result.Succeeded;
+                }
+                StingLog.Info($"STING Phase Balance: preset step applies the plan (params.apply). {question}\n{preview}");
+            }
+            else
+            {
+                var ask = new TaskDialog("STING Phase Balance")
+                {
+                    MainInstruction = question,
+                    MainContent = preview + "\n\n" + rules,
+                    CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No,
+                    DefaultButton = TaskDialogResult.No,
+                };
+                if (ask.Show() != TaskDialogResult.Yes) return Result.Cancelled;
+            }
 
             var panel = StingResultPanel.Create("STING Phase Balance (applied)");
             int applied = 0, refused = 0;
@@ -389,13 +416,28 @@ namespace StingTools.Commands.Panels
                          .Metric("Moves applied", $"{ok}/{bp.Plan.Moves.Count}");
                     foreach (var r in refusedHere) panel.Text("⚠ Revit refused: " + r);
                 }
-                if (applied == 0) tx.RollBack(); else tx.Commit();
+                TransactionStatus status = applied == 0 ? tx.RollBack() : tx.Commit();
+                if (applied > 0 && status != TransactionStatus.Committed)
+                {
+                    // The moves (and the "Actual now" loads read inside the transaction) were undone.
+                    panel.AddSection("NOT APPLIED")
+                         .Text(ElecWriteReport.Landed("move(s) applied", applied, false, status.ToString())
+                               + " The per-board figures above describe the undone state.");
+                    applied = 0;
+                }
             }
             foreach (var p in plans.Where(x => x.Skip != null))
                 panel.AddSection(p.Name.ToUpperInvariant()).Text("Skipped — " + p.Skip);
             panel.SetSubtitle($"{applied} move(s) applied · {refused} refused");
-            panel.Show();
+            PresetDialog.Show(panel, ref message);
             return Result.Succeeded;
+        }
+
+        private static bool IsTrue(string v)
+        {
+            v = (v ?? "").Trim();
+            return v.Equals("true", StringComparison.OrdinalIgnoreCase) || v.Equals("yes", StringComparison.OrdinalIgnoreCase)
+                || v == "1";
         }
 
         private static BoardPlan PlanBoard(Document doc, PanelScheduleView psv)

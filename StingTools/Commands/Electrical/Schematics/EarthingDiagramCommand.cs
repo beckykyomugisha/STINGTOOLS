@@ -36,34 +36,47 @@ namespace StingTools.Commands.Electrical.Schematics
 
             // Read project-level earthing parameters.
             var projInfo = doc.ProjectInformation;
-            string system = projInfo?.LookupParameter("ELC_EARTHING_SYSTEM_TXT")?.AsString()?.Trim();
-            if (string.IsNullOrEmpty(system)) system = "TN-S";
+            string system = projInfo?.LookupParameter(ParamRegistry.ELC_EARTHING_SYSTEM)?.AsString()?.Trim();
+            // The arrangement drawn IS the earthing system. Drawing TN-S for a project
+            // that never said which system it has put a TN-S diagram on a numbered,
+            // stamped sheet of a TT or TN-C-S job. No system, no diagram.
+            if (string.IsNullOrEmpty(system))
+            {
+                PresetDialog.Show("STING Earthing Diagram",
+                    "ELC_EARTHING_SYSTEM_TXT is not set on Project Information (TN-S / TN-C-S / TT / IT), " +
+                    "so there is no earthing arrangement to draw. Set it and run again.", ref message);
+                return Result.Cancelled;
+            }
 
-            string metLocation = projInfo?.LookupParameter("ELC_MET_LOCATION_TXT")?.AsString()?.Trim();
+            string metLocation = projInfo?.LookupParameter(ParamRegistry.ELC_MET_LOCATION)?.AsString()?.Trim();
             if (string.IsNullOrEmpty(metLocation)) metLocation = "Main Switchroom";
 
             using (var tx = new Transaction(doc, "STING Earthing Arrangement Diagram"))
             {
                 tx.Start();
 
-                var view = CreateDraftingView(doc, "STING - Earthing Arrangement");
+                var view = StingTools.Core.Drawing.SchematicViewFactory.CreateOrReplace(doc, "STING - Earthing Arrangement", out string viewError);
                 if (view == null)
                 {
-                    tx.RollBack();
-                    TaskDialog.Show("STING Earthing Diagram",
-                        "Could not create a drafting view — no Drafting ViewFamilyType found.");
+                    StingTools.Core.Electrical.ElecTx.RollBackIfOpen(tx);
+                    message = "Could not make the drafting view: " + viewError;
+                    if (!PresetDialog.Quiet) TaskDialog.Show("STING Earthing Diagram", message);
                     return Result.Failed;
                 }
 
                 DrawEarthingArrangement(doc, view, system, metLocation);
 
-                tx.Commit();
+                StingTools.Core.Electrical.ElecTx.Commit(tx, null);
 
-                TaskDialog.Show("STING Earthing Diagram",
+                // Onto the sheet of the drawing type routing gives E / EARTHING_SCHEMATIC.
+                string sheetLine = StingTools.Core.SLD.SldSheetPlacement.Place(doc,
+                    StingTools.Core.Drawing.DrawingRouteRequests.EarthingSchematic, view);
+
+                PresetDialog.Show("STING Earthing Diagram",
                     $"Earthing arrangement diagram generated.\n\n" +
                     $"View:   {view.Name}\n" +
                     $"System: {system}\n" +
-                    $"MET:    {metLocation}");
+                    $"MET:    {metLocation}\n\n{sheetLine}", ref message);
             }
 
             return Result.Succeeded;
@@ -209,17 +222,6 @@ namespace StingTools.Commands.Electrical.Schematics
 
         // ---------------------------------------------------------------- helpers
 
-        private static ViewDrafting CreateDraftingView(Document doc, string name)
-        {
-            var vft = new FilteredElementCollector(doc)
-                .OfClass(typeof(ViewFamilyType))
-                .Cast<ViewFamilyType>()
-                .FirstOrDefault(t => t.ViewFamily == ViewFamily.Drafting);
-            if (vft == null) return null;
-            var v = ViewDrafting.Create(doc, vft.Id);
-            try { v.Name = name; } catch { }
-            return v;
-        }
 
         private static double Mm(double mm) => mm / 304.8;
 

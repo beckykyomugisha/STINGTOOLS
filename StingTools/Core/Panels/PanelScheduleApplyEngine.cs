@@ -82,6 +82,8 @@ namespace StingTools.Core.Panels
         public int Failed { get; set; }
         public int NoTemplate { get; set; }
         public int DrawingTypeStamped { get; set; }
+        /// <summary>The drawing type the schedules were stamped with (routing, else the shipped id).</summary>
+        public string DrawingTypeId { get; set; }
         public int ParamsStamped { get; set; }
         public int CircuitRefsStamped { get; set; }
         /// <summary>True on a real run when Computed &gt; 0 but Created == 0 (silent-no-op guard).</summary>
@@ -95,8 +97,6 @@ namespace StingTools.Core.Panels
 
     public static class PanelScheduleApplyEngine
     {
-        private const string DrawingTypeId = "elec-panel-schedule-A3";
-
         /// <summary>
         /// Batch-create one PanelScheduleView per in-scope panel using the rule-based
         /// registry. dryRun classifies read-only and creates nothing; a real run creates
@@ -109,6 +109,9 @@ namespace StingTools.Core.Panels
             scope = scope ?? PanelScheduleScope.Project();
 
             var result = new PanelScheduleApplyResult();
+            // The id routing gives E / ELEC_PANEL_SCHEDULE, resolved once for the run.
+            string drawingTypeId = DrawingRouteResolver.IdFor(doc, DrawingRouteRequests.PanelSchedule);
+            result.DrawingTypeId = drawingTypeId;
 
             PanelScheduleTemplateRegistry.Reload(doc);   // read-only config load
 
@@ -205,7 +208,7 @@ namespace StingTools.Core.Panels
                         string key = winningTemplate ?? "(unknown)";
                         result.PerTemplate[key] = result.PerTemplate.TryGetValue(key, out int n) ? n + 1 : 1;
 
-                        if (StampDrawingType(psv)) result.DrawingTypeStamped++;
+                        if (StampDrawingType(psv, drawingTypeId)) result.DrawingTypeStamped++;
                         if (StampPanelParams(panel, psv)) result.ParamsStamped++;
                         string psvName = null;
                         try { psvName = psv.Name; } catch (Exception ex) { StingLog.Warn($"psv.Name read on '{panelName}': {ex.Message}"); }
@@ -224,14 +227,22 @@ namespace StingTools.Core.Panels
                 {
                     try
                     {
-                        if (StampDrawingType(existing)) result.DrawingTypeStamped++;
+                        if (StampDrawingType(existing, drawingTypeId)) result.DrawingTypeStamped++;
                         if (StampPanelParams(panel, existing)) result.ParamsStamped++;
                         result.CircuitRefsStamped += StampCircuitBackrefs(doc, panel, existing.Name);
                     }
                     catch (Exception ex) { result.Errors.Add($"existing {panel?.Id?.Value}: {ex.Message}"); }
                 }
 
-                tx.Commit();
+                var status = tx.Commit();
+                if (status != TransactionStatus.Committed)
+                {
+                    // Every schedule and stamp above was undone.
+                    result.Errors.Insert(0, StingTools.Core.Electrical.ElecWriteReport.Landed(
+                        "schedules created", result.Created, false, status.ToString()));
+                    result.Failed += result.Created;
+                    result.Created = result.DrawingTypeStamped = result.ParamsStamped = result.CircuitRefsStamped = 0;
+                }
             }
 
             try
@@ -260,9 +271,9 @@ namespace StingTools.Core.Panels
 
         // ── post-create wiring (verbatim from BatchPanelSchedulesCommand) ──────────
 
-        private static bool StampDrawingType(PanelScheduleView psv)
+        private static bool StampDrawingType(PanelScheduleView psv, string drawingTypeId)
         {
-            try { return DrawingTypeStamper.Stamp(psv, DrawingTypeId); }
+            try { return DrawingTypeStamper.Stamp(psv, drawingTypeId); }
             catch (Exception ex) { StingLog.Warn($"Stamp drawing-type on '{psv.Name}': {ex.Message}"); return false; }
         }
 
@@ -272,9 +283,13 @@ namespace StingTools.Core.Panels
             int wrote = 0;
             try
             {
-                wrote += Try(panel, ParamRegistry.ELC_PNL_NAME, psv.Name);
+                // The board's designation is its Panel Name — not the schedule VIEW's name.
+                wrote += Try(panel, ParamRegistry.ELC_PNL_NAME, StingTools.Core.Drawing.BoardNames.Of(panel));
                 wrote += Try(panel, ParamRegistry.ELC_PNL_VOLTAGE, ReadString(panel, "Panel Voltage"));
-                wrote += Try(panel, ParamRegistry.ELC_PNL_LOAD, ReadString(panel, "Total Connected"));
+                // Connected TRUE power in kW over the circuits the board feeds (ELEC-27).
+                double? kw = StingTools.Core.Electrical.PanelConnectedLoad.BoardKw(panel);
+                wrote += Try(panel, ParamRegistry.ELC_PNL_LOAD,
+                    kw.HasValue ? StingTools.Core.Electrical.PanelConnectedLoadMath.KwText(kw.Value) : null);
                 wrote += Try(panel, ParamRegistry.ELC_PNL_FED_FROM, ReadString(panel, "Panel Source") ?? ReadString(panel, "Source"));
                 wrote += Try(panel, ParamRegistry.ELC_MAIN_BRK, ReadString(panel, "Mains") ?? ReadString(panel, "Main Disconnect"));
                 wrote += Try(panel, ParamRegistry.ELC_WAYS, ReadInt(panel, "Number Of Circuits") ?? ReadInt(panel, "Number of Slots"));
@@ -322,8 +337,15 @@ namespace StingTools.Core.Panels
                 var p = el?.LookupParameter(nativeParam);
                 if (p == null) return null;
                 if (p.StorageType == StorageType.String) return p.AsString();
-                if (p.StorageType == StorageType.Double) return p.AsValueString();
-                if (p.StorageType == StorageType.Integer) return p.AsInteger().ToString();
+                // The targets (ELC_PNL_VOLTAGE, ELC_PNL_LOAD, ELC_MAIN_BRK) are NUMBER
+                // parameters, which refuse a display string such as "100 A" or "230 V".
+                // Hand over the SI number (V, VA, A) instead; a non-electrical spec is raw.
+                if (p.StorageType == StorageType.Double)
+                {
+                    double v = StingTools.Core.Electrical.ElecUnits.ToSi(p);
+                    return v > 0 ? v.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) : null;
+                }
+                if (p.StorageType == StorageType.Integer) return p.AsInteger().ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
             catch (Exception ex) { StingLog.Warn($"ReadString {nativeParam}: {ex.Message}"); }
             return null;

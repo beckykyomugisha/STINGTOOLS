@@ -489,25 +489,82 @@ namespace StingTools.Core.Drawing
             }
         }
 
+        /// <summary>DTW-10: drop the resolver indexes for every document — what the
+        /// no-argument <c>InvalidateCache()</c> promises (it was an empty stub, so
+        /// AecFilters_Create / _Reload left a stale index behind).</summary>
+        internal static void InvalidateAllResolverCaches()
+        {
+            lock (_resolveLock)
+            {
+                _filterIdByDoc.Clear();
+                _fillPatternByDoc.Clear();
+            }
+        }
+
+        /// <summary>DTW-126: how old an index must be before a miss rebuilds it.</summary>
+        private static readonly TimeSpan MissRevalidateInterval = TimeSpan.FromSeconds(5);
+        /// <summary>When each store's index for each document was built (guarded by _resolveLock).</summary>
+        private static readonly Dictionary<object, Dictionary<string, DateTime>> _builtAt
+            = new Dictionary<object, Dictionary<string, DateTime>>();
+
         private static ElementId LookupCached(
             Dictionary<string, Dictionary<string, ElementId>> store,
-            Document doc, string name, Func<Document, Dictionary<string, ElementId>> build)
+            Document doc, string name, Func<Document, Dictionary<string, ElementId>> build,
+            Func<Element, bool> isExpected)
         {
             if (string.IsNullOrWhiteSpace(name)) return ElementId.InvalidElementId;
             var key = ResolveDocKey(doc);
             lock (_resolveLock)
             {
-                if (!store.TryGetValue(key, out var index))
+                // At most one rebuild: a hit that no longer names a live element of
+                // the expected kind (deleted, or minted inside a transaction that
+                // then rolled back) drops the index and looks again.
+                if (!_builtAt.TryGetValue(store, out var builtAt))
+                    _builtAt[store] = builtAt = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    try { index = build(doc); }
-                    catch (Exception ex)
+                    bool builtNow = false;
+                    if (!store.TryGetValue(key, out var index))
                     {
-                        StingTools.Core.StingLog.Warn($"Resolver index build: {ex.Message}");
-                        index = new Dictionary<string, ElementId>(StringComparer.OrdinalIgnoreCase);
+                        try { index = build(doc); }
+                        catch (Exception ex)
+                        {
+                            StingTools.Core.StingLog.Warn($"Resolver index build: {ex.Message}");
+                            index = new Dictionary<string, ElementId>(StringComparer.OrdinalIgnoreCase);
+                        }
+                        store[key] = index;
+                        builtAt[key] = DateTime.UtcNow;
+                        builtNow = true;
                     }
-                    store[key] = index;
+                    if (!index.TryGetValue(name, out var id))
+                    {
+                        // DTW-126: a miss was final, so a filter or pattern made after the
+                        // index was built (by another command, or by hand) read as absent for
+                        // the rest of the session. An index older than the revalidate interval
+                        // is rebuilt once and looked in again; rate-limited per document so a
+                        // batch asking for many genuinely absent names does not rescan per call.
+                        if (!builtNow && builtAt.TryGetValue(key, out var at)
+                            && DateTime.UtcNow - at >= MissRevalidateInterval)
+                        {
+                            store.Remove(key);
+                            continue;
+                        }
+                        return ElementId.InvalidElementId;
+                    }
+
+                    // DTW-10: validate the hit. A stale id used to be returned as-is
+                    // and AddFilter threw once per view for the rest of the session.
+                    Element el = null;
+                    try { el = doc?.GetElement(id); }
+                    catch (Exception ex) { StingTools.Core.StingLog.Warn($"Resolver hit '{name}' unreadable: {ex.Message}"); }
+                    if (el != null && el.IsValidObject && isExpected(el)
+                        && string.Equals(el.Name, name, StringComparison.OrdinalIgnoreCase))
+                        return id;
+
+                    StingTools.Core.StingLog.Info($"Resolver: cached id for '{name}' is stale — rebuilding the index.");
+                    store.Remove(key);
                 }
-                return index.TryGetValue(name, out var id) ? id : ElementId.InvalidElementId;
+                return ElementId.InvalidElementId;
             }
         }
 
@@ -519,17 +576,59 @@ namespace StingTools.Core.Drawing
                     if (el is ParameterFilterElement f && !string.IsNullOrEmpty(f.Name) && !m.ContainsKey(f.Name))
                         m[f.Name] = f.Id;
                 return m;
-            });
+            }, el => el is ParameterFilterElement);
 
+        /// <summary>
+        /// DTW-165: resolve a fill pattern named in the data. Solid is recognised by
+        /// meaning (FillPattern.IsSolidFill) whatever it is called — "Solid fill"
+        /// never matched Revit's "&lt;Solid fill&gt;" — and other names are tried as
+        /// written, then by the aliases in <see cref="FillPatternNames"/> (Revit
+        /// default-template spellings, then the STING patterns CreateFillPatterns
+        /// makes). InvalidElementId on a miss; the caller reports it.
+        /// </summary>
         internal static ElementId ResolveFillPattern(Document doc, string name)
-            => LookupCached(_fillPatternByDoc, doc, name, d =>
+        {
+            if (doc == null || string.IsNullOrWhiteSpace(name)) return ElementId.InvalidElementId;
+            if (FillPatternNames.IsSolidName(name)) return ResolveSolidFill(doc);
+            foreach (var candidate in FillPatternNames.Candidates(name))
             {
-                var m = new Dictionary<string, ElementId>(StringComparer.OrdinalIgnoreCase);
-                foreach (var el in new FilteredElementCollector(d).OfClass(typeof(FillPatternElement)))
-                    if (el is FillPatternElement f && !string.IsNullOrEmpty(f.Name) && !m.ContainsKey(f.Name))
-                        m[f.Name] = f.Id;
-                return m;
-            });
+                var id = LookupCached(_fillPatternByDoc, doc, candidate, d =>
+                {
+                    var m = new Dictionary<string, ElementId>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var el in new FilteredElementCollector(d).OfClass(typeof(FillPatternElement)))
+                        if (el is FillPatternElement f && !string.IsNullOrEmpty(f.Name) && !m.ContainsKey(f.Name))
+                            m[f.Name] = f.Id;
+                    return m;
+                }, el => el is FillPatternElement);
+                if (id != ElementId.InvalidElementId) return id;
+            }
+            return ElementId.InvalidElementId;
+        }
+
+        /// <summary>The project's solid fill (drafting target preferred), found by IsSolidFill.</summary>
+        internal static ElementId ResolveSolidFill(Document doc)
+        {
+            if (doc == null) return ElementId.InvalidElementId;
+            ElementId model = ElementId.InvalidElementId;
+            try
+            {
+                foreach (var el in new FilteredElementCollector(doc).OfClass(typeof(FillPatternElement)))
+                {
+                    if (!(el is FillPatternElement fpe)) continue;
+                    FillPattern fp = null;
+                    try { fp = fpe.GetFillPattern(); }
+                    catch (Exception ex) { StingTools.Core.StingLog.WarnRateLimited("ResolveSolidFill.Read", $"Fill pattern '{fpe.Name}' unreadable: {ex.Message}"); }
+                    if (fp == null || !fp.IsSolidFill) continue;
+                    if (fp.Target == FillPatternTarget.Drafting) return fpe.Id;
+                    if (model == ElementId.InvalidElementId) model = fpe.Id;
+                }
+            }
+            catch (Exception ex)
+            {
+                StingTools.Core.StingLog.Warn($"ResolveSolidFill: {ex.Message}");
+            }
+            return model;
+        }
     }
 }
 
@@ -546,7 +645,7 @@ namespace StingTools.Core.Drawing
             if (tb == null || keys == null) return false;
             foreach (var k in keys)
             {
-                try { if (tb.LookupParameter(k) != null) return true; }
+                try { if (LookupDeclared(tb, k) != null) return true; }
                 catch (Exception ex)
                 {
                     // V-10: a throw reads as "title block has none of these keys",

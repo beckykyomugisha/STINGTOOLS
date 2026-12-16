@@ -29,6 +29,9 @@ namespace StingTools.Commands.Electrical.FaultCurrent
     {
         public static List<FaultPropagationResult> LastResults { get; private set; }
             = new List<FaultPropagationResult>();
+        /// <summary>The document LastResults were computed on (ElecResultScope.Key); consumers
+        /// refuse results from another model — they are keyed by element id.</summary>
+        public static string LastResultsDocKey { get; private set; }
 
         public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
         {
@@ -36,7 +39,24 @@ namespace StingTools.Commands.Electrical.FaultCurrent
             if (ctx == null) { message = "No active document."; return Result.Failed; }
             var doc = ctx.Doc;
 
+            // Workflow preset (Calc_FaultCurrent): no dialog; the report goes to the step message.
+            // Step param: utilityFaultKa (kA at the origin). Default: the Electrical panel's field
+            // when the panel is open; with neither the step FAILS — the 25 kA placeholder is not
+            // used unattended (ElectricalStepInputs.UtilityFaultKa).
+            bool headless = WorkflowEngine.IsRunningPreset;
             double utilityKa = StingElectricalCommandHandler.CurrentUtilityFaultKa;
+            string utilitySource = "Electrical panel input";
+            if (headless)
+            {
+                if (!ElectricalStepInputs.UtilityFaultKa(out utilityKa, out var err))
+                { message = "Fault current: " + err; return Result.Failed; }
+                if (utilityKa <= 0)
+                {
+                    message = "Fault current: the Electrical panel's utility fault level is blank — enter it, or set params.utilityFaultKa.";
+                    return Result.Failed;
+                }
+                if (!string.IsNullOrWhiteSpace(WorkflowEngine.StepParam("utilityFaultKa"))) utilitySource = "step param utilityFaultKa";
+            }
             bool utilityAssumed = utilityKa <= 0;
             // The dock panel field defaults to 25 kA; 0/blank falls back to the
             // same figure and says so below. It is a placeholder, not a UMEME value.
@@ -45,18 +65,26 @@ namespace StingTools.Commands.Electrical.FaultCurrent
             var root = StingTools.Core.SLD.SLDCircuitTraverser.BuildHierarchy(doc);
             if (root == null)
             {
+                if (headless)
+                {
+                    message = "Fault current: no SLD hierarchy found — place an electrical incomer panel first.";
+                    return Result.Failed;
+                }
                 TaskDialog.Show("STING Fault Current",
                     "No SLD hierarchy found. Place an electrical incomer panel first.");
                 return Result.Cancelled;
             }
 
             var wireTables = WireTableSet.Load(StingToolsApp.DataPath);
-            var aicTiers   = LoadAicTiers();
+            var aicSet     = LoadAicTierSet();
+            var aicTiers   = aicSet.Tiers;
             var results = FaultCurrentEngine.PropagateAll(root, utilityKa, wireTables,
-                ResolveSupply, aicTiers).Values.ToList();
+                ResolveSupply, aicTiers, aicSet.MarginPct).Values.ToList();
             LastResults = results;
+            LastResultsDocKey = ElecResultScope.Key(doc.PathName, doc.Title);
 
             int written = 0;
+            TransactionStatus stampStatus;
             using (var tx = new Transaction(doc, "STING Stamp Fault Levels"))
             {
                 tx.Start();
@@ -76,17 +104,19 @@ namespace StingTools.Commands.Electrical.FaultCurrent
                     }
                     catch (Exception ex) { StingLog.Warn($"Stamp fault to panel: {ex.Message}"); }
                 }
-                tx.Commit();
+                stampStatus = tx.Commit();
             }
+            bool stampKept = stampStatus == TransactionStatus.Committed;
 
             try { ComplianceScan.InvalidateCache(); } catch (Exception ex) { StingLog.Warn($"Suppressed: {ex.Message}"); }
             var top = results.OrderByDescending(r => r.FaultKa).FirstOrDefault();
             var sb = new System.Text.StringBuilder();
             sb.AppendLine($"Calculated maximum fault levels (IEC 60909-0, c = {Iec60909Lv.CMaxLv:0.00}) " +
-                          $"for {results.Count} panel(s). Stamped {written} ELC_PNL_SHORT_CIRCUIT_RATING_KA values.");
+                          $"for {results.Count} panel(s). " +
+                          ElecWriteReport.Landed("ELC_PNL_SHORT_CIRCUIT_RATING_KA value(s) stamped", written, stampKept, stampStatus.ToString()));
             if (top != null) sb.AppendLine($"Highest: {top.FaultKa:0.0} kA at {top.PanelName}.");
             sb.AppendLine($"Upstream fault level at origin: {utilityKa:0.0} kA" +
-                          (utilityAssumed ? " (ASSUMED — no value entered on the Electrical panel)" : " (Electrical panel input)"));
+                          (utilityAssumed ? " (ASSUMED — no value entered on the Electrical panel)" : $" ({utilitySource})"));
             sb.AppendLine($"Source R/X split: IEC 60909-0 §6.2 default (RQ = {Iec60909Lv.SourceROverX}·XQ) — ASSUMED for an LV source.");
             var withNotes = results.Where(r => r.Assumptions != null && r.Assumptions.Count > 0)
                                    .OrderBy(r => r.PanelName).ToList();
@@ -100,7 +130,7 @@ namespace StingTools.Commands.Electrical.FaultCurrent
                 foreach (var r in withNotes)
                     StingLog.Info($"FaultCurrent {r.PanelName}: {r.FaultKa:0.00} kA — {string.Join("; ", r.Assumptions)}");
             }
-            TaskDialog.Show("STING Fault Current", sb.ToString());
+            PresetDialog.Show("STING Fault Current", sb.ToString(), ref message);
             return Result.Succeeded;
         }
 
@@ -161,12 +191,12 @@ namespace StingTools.Commands.Electrical.FaultCurrent
             }
             catch (Exception ex) { StingLog.Warn($"FaultCurrent feeder circuit '{node.Label}': {ex.Message}"); }
 
-            info.FeederCsaMm2 = ReadNumber(fi, "ELC_FEEDER_CSA_MM2");
-            if (info.FeederCsaMm2 <= 0) info.FeederCsaMm2 = ReadNumber(fi, "ELC_CBL_SZ_MM");
+            info.FeederCsaMm2 = ReadCsa(fi, "ELC_FEEDER_CSA_MM2");
+            if (info.FeederCsaMm2 <= 0) info.FeederCsaMm2 = ReadCsa(fi, "ELC_CBL_SZ_MM");
             if (info.FeederCsaMm2 <= 0 && feeder != null)
             {
-                info.FeederCsaMm2 = ReadNumber(feeder, "ELC_FEEDER_CSA_MM2");
-                if (info.FeederCsaMm2 <= 0) info.FeederCsaMm2 = ReadNumber(feeder, "ELC_CBL_SZ_MM");
+                info.FeederCsaMm2 = ReadCsa(feeder, "ELC_FEEDER_CSA_MM2");
+                if (info.FeederCsaMm2 <= 0) info.FeederCsaMm2 = ReadCsa(feeder, "ELC_CBL_SZ_MM");
             }
 
             double len = ReadNumber(fi, "ELC_CBL_LENGTH_M");
@@ -190,6 +220,23 @@ namespace StingTools.Commands.Electrical.FaultCurrent
                 }
             }
             return info;
+        }
+
+        /// <summary>
+        /// A conductor size from a TEXT parameter ("2,5", "2.5 mm²", "4x16") through
+        /// WireSizeParser; ReadNumber's leading-number regex read "2,5" as 2 mm², which
+        /// overstates the cable's resistance and understates the fault level.
+        /// </summary>
+        private static double ReadCsa(Element el, string paramName)
+        {
+            try
+            {
+                var p = el?.LookupParameter(paramName);
+                if (p != null && p.HasValue && p.StorageType == StorageType.String)
+                    return WireSizeParser.ParseCsaMm2(p.AsString());
+            }
+            catch (Exception ex) { StingLog.Warn($"FaultCurrent read {paramName}: {ex.Message}"); }
+            return ReadNumber(el, paramName);
         }
 
         /// <summary>
@@ -222,19 +269,18 @@ namespace StingTools.Commands.Electrical.FaultCurrent
             return 0;
         }
 
-        public static double[] LoadAicTiers()
+        public static double[] LoadAicTiers() => LoadAicTierSet().Tiers;
+
+        /// <summary>STING_AIC_TIERS.json — the tiers AND its safetyMarginPct (once ignored).</summary>
+        public static AicTierSet LoadAicTierSet()
         {
             try
             {
                 string path = StingToolsApp.FindDataFile("STING_AIC_TIERS.json");
-                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return new double[0];
-                var root = JObject.Parse(File.ReadAllText(path));
-                return ((root["tiers_kA"] as JArray) ?? new JArray())
-                    .Select(t => t.Value<double>())
-                    .OrderBy(x => x)
-                    .ToArray();
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return new AicTierSet();
+                return AicTier.Parse(File.ReadAllText(path));
             }
-            catch (Exception ex) { StingLog.Warn($"LoadAicTiers: {ex.Message}"); return new double[0]; }
+            catch (Exception ex) { StingLog.Warn($"LoadAicTiers: {ex.Message}"); return new AicTierSet(); }
         }
     }
 
@@ -253,15 +299,36 @@ namespace StingTools.Commands.Electrical.FaultCurrent
             if (ctx == null) { message = "No active document."; return Result.Failed; }
             var doc = ctx.Doc;
 
+            // Workflow preset (Calc_AicStamp): no step params — it stamps the tiers for the fault
+            // levels the last Calc_FaultCurrent computed; without them the step fails. The
+            // summary goes to the step message.
             var results = FaultCurrentCommand.LastResults;
+            if (results != null && results.Count > 0
+                && !ElecResultScope.Matches(FaultCurrentCommand.LastResultsDocKey, ElecResultScope.Key(doc.PathName, doc.Title)))
+            {
+                // Another model's study: its element ids mean nothing here (or, in a detached
+                // copy, the same boards at an older state).
+                string why = "AIC stamp: " + ElecResultScope.Refusal("Fault Current", FaultCurrentCommand.LastResultsDocKey);
+                if (WorkflowEngine.IsRunningPreset) { message = why; return Result.Failed; }
+                TaskDialog.Show("STING AIC", why);
+                return Result.Failed;
+            }
             if (results == null || results.Count == 0)
             {
+                if (WorkflowEngine.IsRunningPreset)
+                {
+                    message = "AIC stamp: no fault levels to rate — run Calc_FaultCurrent earlier in the preset.";
+                    return Result.Failed;
+                }
                 TaskDialog.Show("STING AIC", "Run fault-current calculation first.");
                 return Result.Failed;
             }
-            var tiers = FaultCurrentCommand.LoadAicTiers();
+            var tierSet = FaultCurrentCommand.LoadAicTierSet();
+            var tiers = tierSet.Tiers;
 
-            int stamped = 0;
+            int stamped = 0, refused = 0;
+            var noTier = new List<string>();
+            TransactionStatus status;
             using (var tx = new Transaction(doc, "STING Stamp AIC Tiers"))
             {
                 tx.Start();
@@ -273,18 +340,27 @@ namespace StingTools.Commands.Electrical.FaultCurrent
                         if (elId == null) continue;
                         var panel = doc.GetElement(elId) as FamilyInstance;
                         if (panel == null) continue;
-                        double aic = FaultCurrentEngine.NextAicTierKa(r.FaultKa, tiers);
-                        ParameterHelpers.SetString(panel, ParamRegistry.ELC_PNL_AIC_KA,
-                            $"{aic:0.0}", overwrite: true);
-                        stamped++;
+                        double aic = FaultCurrentEngine.NextAicTierKa(r.FaultKa, tiers, tierSet.MarginPct);
+                        // No tier covers this board: write nothing rather than a rating
+                        // below its fault level (the old lookup stamped the largest tier).
+                        if (aic <= 0) { noTier.Add($"{r.PanelName}: {AicTier.NoTierReason(r.FaultKa, tiers, tierSet.MarginPct)}"); continue; }
+                        if (ParameterHelpers.SetString(panel, ParamRegistry.ELC_PNL_AIC_KA,
+                                aic.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture), overwrite: true))
+                            stamped++;
+                        else refused++;
                     }
-                    catch (Exception ex) { StingLog.Warn($"Stamp AIC: {ex.Message}"); }
+                    catch (Exception ex) { refused++; StingLog.Warn($"Stamp AIC: {ex.Message}"); }
                 }
-                tx.Commit();
+                status = tx.Commit();
             }
             try { ComplianceScan.InvalidateCache(); } catch (Exception ex) { StingLog.Warn($"Suppressed: {ex.Message}"); }
-            TaskDialog.Show("STING AIC", $"AIC ratings stamped to {stamped} panel(s).");
-            return Result.Succeeded;
+            var sb = new System.Text.StringBuilder(ElecWriteReport.Landed("AIC rating(s) stamped", stamped, status == TransactionStatus.Committed, status.ToString()));
+            if (refused > 0) sb.Append($"\n{refused} panel(s) refused the write — is ELC_PNL_AIC_RATING_KA bound to Electrical Equipment? Run Load Params.");
+            if (noTier.Count > 0)
+                sb.Append($"\n\nNOT stamped — no standard tier ({noTier.Count}):\n  " + string.Join("\n  ", noTier.Take(15))
+                          + (noTier.Count > 15 ? $"\n  … {noTier.Count - 15} more" : ""));
+            PresetDialog.Show("STING AIC", sb.ToString(), ref message);
+            return status == TransactionStatus.Committed && refused == 0 && noTier.Count == 0 ? Result.Succeeded : Result.Failed;
         }
     }
 }

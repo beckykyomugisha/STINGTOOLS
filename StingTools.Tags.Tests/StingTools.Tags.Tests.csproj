@@ -47,6 +47,8 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
     <!-- Same version as the main plugin to avoid transitive mismatch. -->
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <!-- DTW-179..183: the Drawing Type Excel round-trip (Revit-free half) is exercised end to end. -->
+    <PackageReference Include="ClosedXML" Version="0.104.2" />
   </ItemGroup>
 
   <ItemGroup>
@@ -59,10 +61,17 @@
          Document-keyed cache) is NOT linked, it is the Revit-bound half.
          TestHelpers/StingLogShim.cs is picked up by the SDK's default Compile glob. -->
     <Compile Include="..\StingTools\Core\TagTokenPolicy.cs" Link="Core\TagTokenPolicy.cs" />
+    <Compile Include="..\StingTools\Core\TokenConfidenceBands.cs" Link="Core\TokenConfidenceBands.cs" />
+    <Compile Include="..\StingTools\Core\ProjectConfigLocator.cs" Link="Core\ProjectConfigLocator.cs" />
+    <Compile Include="..\StingTools\Core\TokenBindingPreflight.cs" Link="Core\TokenBindingPreflight.cs" />
+    <Compile Include="..\StingTools\Core\SysConnectorChoice.cs" Link="Core\SysConnectorChoice.cs" />
     <!-- Numeric text extracted from a Revit value string. Revit-free: the culture and
          separator cases are exactly the ones that look obvious and are not. -->
     <Compile Include="..\StingTools\Core\UnitValueText.cs" Link="Core\UnitValueText.cs" />
     <Compile Include="..\StingTools\Core\CoordLogFormat.cs" Link="Core\CoordLogFormat.cs" />
+    <Compile Include="..\StingTools\Core\ConfigFileMerge.cs" Link="Core\ConfigFileMerge.cs" />
+    <Compile Include="..\StingTools\Core\ProjectConfigKeys.cs" Link="Core\ProjectConfigKeys.cs" />
+    <Compile Include="..\StingTools\Core\ProximityRule.cs" Link="Core\ProximityRule.cs" />
     <!-- Why a family refuses to load into a project. Revit-free half only: the
          collectors that read a FamilyManager and a Document live in
          Tags/SharedParamPreflight.cs. The comparison is here because every
@@ -70,7 +79,13 @@
          vocabularies for one spec without equating number and integer. -->
     <Compile Include="..\StingTools\Core\SharedParamTypeConflict.cs" Link="Core\SharedParamTypeConflict.cs" />
     <Compile Include="..\StingTools\Tags\TagCategoryNameForms.cs" Link="Tags\TagCategoryNameForms.cs" />
+    <!-- TAGFAM-7: the tag family name-matching rule + legacy alias table, and the tier map
+         that resolves through it. Both Revit-free. -->
+    <Compile Include="..\StingTools\Tags\TagFamilyNameAliases.cs" Link="Tags\TagFamilyNameAliases.cs" />
+    <Compile Include="..\StingTools\Core\PerFamilyTierMap.cs" Link="Core\PerFamilyTierMap.cs" />
     <Compile Include="..\StingTools\Tags\TagConfigDeclarations.cs" Link="Tags\TagConfigDeclarations.cs" />
+    <Compile Include="..\StingTools\Tags\SharedParamSubset.cs" Link="Tags\SharedParamSubset.cs" />
+    <Compile Include="..\StingTools\Tags\TagFormatConfig.cs" Link="Tags\TagFormatConfig.cs" />
     <Compile Include="..\StingTools\Tags\TagParamBindingAudit.cs" Link="Tags\TagParamBindingAudit.cs" />
     <Compile Include="..\StingTools\Core\BindingProfiles.cs" Link="Core\BindingProfiles.cs" />
     <Compile Include="..\StingTools\Core\Bs8666Label.cs" Link="Core\Bs8666Label.cs" />
@@ -103,6 +118,12 @@
          hand-worked example. FaultCurrentEngine, LoadDemandEngine and
          BS7671ComplianceEngine delegate here so the plugin runs the tested copy. -->
     <Compile Include="..\StingTools\Core\Electrical\Iec60909Lv.cs" Link="Core\Electrical\Iec60909Lv.cs" />
+    <Compile Include="..\StingTools\Core\Electrical\AicTier.cs" Link="Core\Electrical\AicTier.cs" />
+    <Compile Include="..\StingTools\Core\Electrical\ElecWriteReport.cs" Link="Core\Electrical\ElecWriteReport.cs" />
+    <Compile Include="..\StingTools\Core\Electrical\ElecResultScope.cs" Link="Core\Electrical\ElecResultScope.cs" />
+    <Compile Include="..\StingTools\Core\BipNames.cs" Link="Core\BipNames.cs" />
+    <Compile Include="..\StingTools\Core\NumberText.cs" Link="Core\NumberText.cs" />
+    <Compile Include="..\StingTools\Core\Electrical\PanelConnectedLoadMath.cs" Link="Core\Electrical\PanelConnectedLoadMath.cs" />
     <Compile Include="..\StingTools\Core\Electrical\PowerFactorCorrection.cs" Link="Core\Electrical\PowerFactorCorrection.cs" />
     <Compile Include="..\StingTools\Core\Calc\VoltageDropSolver.cs" Link="Core\Calc\VoltageDropSolver.cs" />
     <Compile Include="..\StingTools\Commands\Electrical\Compliance\BS7671Thresholds.cs" Link="Commands\Electrical\Compliance\BS7671Thresholds.cs" />
@@ -123,6 +144,11 @@
     <Compile Include="..\StingTools\Core\NumericTextMirrorRule.cs" Link="Core\NumericTextMirrorRule.cs" />
     <Compile Include="..\StingTools\Core\DisplayGateRule.cs" Link="Core\DisplayGateRule.cs" />
     <Compile Include="..\StingTools\Core\HvacDirectionFromName.cs" Link="Core\HvacDirectionFromName.cs" />
+    <!-- LVL / ZONE / LOC codes read from level, room and workset names (tagging accuracy
+         review 2026-09-29). Revit-free; SpatialAutoDetect and GetLevelCodeForLevel call it. -->
+    <Compile Include="..\StingTools\Core\SpatialNameCodes.cs" Link="Core\SpatialNameCodes.cs" />
+    <!-- TAGACC-6: English category names for a localised Revit. Revit-free. -->
+    <Compile Include="..\StingTools\Core\CategoryEnglishNames.cs" Link="Core\CategoryEnglishNames.cs" />
     <Compile Include="..\StingTools\Core\TierGateScope.cs" Link="Core\TierGateScope.cs" />
     <Compile Include="..\StingTools\Core\Content\TagLibraryPromotion.cs" Link="Core\Content\TagLibraryPromotion.cs" />
     <Compile Include="..\StingTools\Commands\TagStudio\RevitBackupSweeper.cs" Link="Commands\TagStudio\RevitBackupSweeper.cs" />
@@ -161,6 +187,10 @@
     <Compile Include="..\StingTools\Commands\Electrical\Coordination\IecMcbBands.cs" Link="Commands\Electrical\Coordination\IecMcbBands.cs" />
     <Compile Include="..\StingTools\Core\Hvac\LifeCycleCostEngine.cs" Link="Core\Hvac\LifeCycleCostEngine.cs" />
     <Compile Include="..\StingTools\Core\ScopeBoxLoc.cs" Link="Core\ScopeBoxLoc.cs" />
+    <!-- MDP-1: which placement packs load, and the wizard's level-name advice.
+         PlacementRuleLoader and ProjectSetupWizard read these same files. -->
+    <Compile Include="..\StingTools\Core\Placement\PlacementPackRegistry.cs" Link="Core\Placement\PlacementPackRegistry.cs" />
+    <Compile Include="..\StingTools\Core\LevelNameAdvice.cs" Link="Core\LevelNameAdvice.cs" />
     <Compile Include="..\StingTools\Core\ProdPatternMatcher.cs" Link="Core\ProdPatternMatcher.cs" />
     <Compile Include="..\StingTools\Core\ProdResolver.cs" Link="Core\ProdResolver.cs" />
     <Compile Include="..\StingTools\Core\TagTokenIntegrity.cs" Link="Core\TagTokenIntegrity.cs" />
@@ -185,6 +215,8 @@
     <Compile Include="..\StingTools\Core\Drawing\SheetDisciplineConfig.cs" Link="Core\Drawing\SheetDisciplineConfig.cs" />
     <Compile Include="..\StingTools\Core\Drawing\SheetFormResolver.cs" Link="Core\Drawing\SheetFormResolver.cs" />
     <Compile Include="..\StingTools\Core\Drawing\IsoLevelCode.cs" Link="Core\Drawing\IsoLevelCode.cs" />
+    <!-- DTW-129: the sheet level stamp takes the code the ISO sheet number takes. -->
+    <Compile Include="..\StingTools\Core\Drawing\SheetLevelCode.cs" Link="Core\Drawing\SheetLevelCode.cs" />
     <Compile Include="..\StingTools\Core\Drawing\SheetNumberTidy.cs" Link="Core\Drawing\SheetNumberTidy.cs" />
     <Compile Include="..\StingTools\Core\Drawing\Iso19650Suitability.cs" Link="Core\Drawing\Iso19650Suitability.cs" />
     <!-- Export discipline sub-folder matching (A -> A_Architectural). Revit-free. -->
@@ -193,6 +225,11 @@
     <Compile Include="..\StingTools\Core\Drawing\AnnotationProvenance.cs" Link="Core\Drawing\AnnotationProvenance.cs" />
     <Compile Include="..\StingTools\Core\Drawing\TagSizeVariant.cs" Link="Core\Drawing\TagSizeVariant.cs" />
     <Compile Include="..\StingTools\Core\Drawing\TagRuleIdentity.cs" Link="Core\Drawing\TagRuleIdentity.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\SpatialTagRouting.cs" Link="Core\Drawing\SpatialTagRouting.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\Dimensioning\GridChainGeometry.cs" Link="Core\Drawing\Dimensioning\GridChainGeometry.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\Dimensioning\MepRunPlanning.cs" Link="Core\Drawing\Dimensioning\MepRunPlanning.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\Dimensioning\WallAxisRules.cs" Link="Core\Drawing\Dimensioning\WallAxisRules.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\Dimensioning\InvertNoteRules.cs" Link="Core\Drawing\Dimensioning\InvertNoteRules.cs" />
     <Compile Include="..\StingTools\Core\Drawing\ViewFamilyTypeChoice.cs" Link="Core\Drawing\ViewFamilyTypeChoice.cs" />
     <Compile Include="..\StingTools\Core\Drawing\FaceChoice.cs" Link="Core\Drawing\FaceChoice.cs" />
     <Compile Include="..\StingTools\Core\Drawing\MaterialCalloutPlan.cs" Link="Core\Drawing\MaterialCalloutPlan.cs" />
@@ -203,7 +240,16 @@
          TitleBlockParamApplier / TitleBlockResolver / TitleBlockFactory. -->
     <Compile Include="..\StingTools\Core\Drawing\TitleBlockTemplate.cs" Link="Core\Drawing\TitleBlockTemplate.cs" />
     <Compile Include="..\StingTools\Core\Drawing\TitleBlockFamilyNaming.cs" Link="Core\Drawing\TitleBlockFamilyNaming.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\TitleBlockParamAliases.cs" Link="Core\Drawing\TitleBlockParamAliases.cs" />
     <Compile Include="..\StingTools\Core\Drawing\TitleBlockSeedRemap.cs" Link="Core\Drawing\TitleBlockSeedRemap.cs" />
+    <!-- DTW-149/155: the title-block spec model + its extends resolution are
+         Revit-free; the tests resolve every shipped family through the real
+         Resolve(). Load() needs StingToolsApp.FindDataFile (TestHelpers shim). -->
+    <Compile Include="..\StingTools\Core\Drawing\TitleBlockSpec.cs" Link="Core\Drawing\TitleBlockSpec.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\SlotFitScale.cs" Link="Core\Drawing\SlotFitScale.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\SheetSequenceSeed.cs" Link="Core\Drawing\SheetSequenceSeed.cs" />
+    <!-- DTW-194..213: the producer's edge-case decisions, Revit-free. -->
+    <Compile Include="..\StingTools\Core\Drawing\ProductionEdgeDecisions.cs" Link="Core\Drawing\ProductionEdgeDecisions.cs" />
     <!-- The annotation rule-kind vocabulary + the sheet-number policy + the
          style-pack routing predicate. All three are Revit-free on purpose, so
          the gates that keep the shipped JSON and the runner in agreement can
@@ -214,11 +260,26 @@
          SHIPPED models rather than a test-local copy that could disagree. -->
     <Compile Include="..\StingTools\Core\Drawing\DrawingType.cs" Link="Core\Drawing\DrawingType.cs" />
     <Compile Include="..\StingTools\Core\Drawing\IsoTagText.cs" Link="Core\Drawing\IsoTagText.cs" />
+    <!-- TAGFAM-9: which style params a new tag family carries. The shipped
+         tag_style_catalogue.json is parsed through this, the same code the plugin runs. -->
+    <Compile Include="..\StingTools\Core\TagStyleFamilyParams.cs" Link="Core\TagStyleFamilyParams.cs" />
+    <Compile Include="..\StingTools\Core\TagFamilyParamScope.cs" Link="Core\TagFamilyParamScope.cs" />
     <Compile Include="..\StingTools\Core\Drawing\TagColorSchemeNames.cs" Link="Core\Drawing\TagColorSchemeNames.cs" />
     <Compile Include="..\StingTools\Core\DisplayMirrorNames.cs" Link="Core\DisplayMirrorNames.cs" />
     <Compile Include="..\StingTools\Core\RevitBackupFiles.cs" Link="Core\RevitBackupFiles.cs" />
     <Compile Include="..\StingTools\Core\Drawing\AnnotationRulePack.cs" Link="Core\Drawing\AnnotationRulePack.cs" />
     <Compile Include="..\StingTools\Core\Drawing\ViewStylePack.cs" Link="Core\Drawing\ViewStylePack.cs" />
+    <!-- DTW-166/167/171: the AEC filter POCO + the factory's Revit-free decisions. -->
+    <Compile Include="..\StingTools\Core\Drawing\AecFilterDefinition.cs" Link="Core\Drawing\AecFilterDefinition.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\AecFilterRuleLogic.cs" Link="Core\Drawing\AecFilterRuleLogic.cs" />
+    <!-- DTW-168: MR_SCHEDULES.csv VIEW_FILTER rule grammar (Revit-free). -->
+    <Compile Include="..\StingTools\Core\Drawing\ViewFilterRuleText.cs" Link="Core\Drawing\ViewFilterRuleText.cs" />
+    <!-- DTW-165: fill-pattern name normaliser (Revit-free). -->
+    <Compile Include="..\StingTools\Core\Drawing\FillPatternNames.cs" Link="Core\Drawing\FillPatternNames.cs" />
+    <!-- DTW-163: managed-template field -> BuiltInParameter map (Revit-free). -->
+    <Compile Include="..\StingTools\Core\Drawing\ManagedTemplateFields.cs" Link="Core\Drawing\ManagedTemplateFields.cs" />
+    <!-- DTW-221 / DTW-222: the pre-DTW-198 level shape. -->
+    <Compile Include="..\StingTools\Core\Drawing\LegacyLevelShape.cs" Link="Core\Drawing\LegacyLevelShape.cs" />
     <!-- V-11: the pack-intent-before-document-capability decision. -->
     <Compile Include="..\StingTools\Core\Drawing\WorksetVisibilityPlan.cs" Link="Core\Drawing\WorksetVisibilityPlan.cs" />
     <Compile Include="..\StingTools\Core\Drawing\AnnotationRuleKinds.cs" Link="Core\Drawing\AnnotationRuleKinds.cs" />
@@ -228,22 +289,42 @@
     <Compile Include="..\StingTools\Core\Drawing\AnnotationRuleResolution.cs" Link="Core\Drawing\AnnotationRuleResolution.cs" />
     <Compile Include="..\StingTools\Core\Drawing\RevitCategoryTree.cs" Link="Core\Drawing\RevitCategoryTree.cs" />
     <Compile Include="..\StingTools\Core\Drawing\SheetNumberPolicy.cs" Link="Core\Drawing\SheetNumberPolicy.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\SlotViewTypeCompatibility.cs" Link="Core\Drawing\SlotViewTypeCompatibility.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\ExteriorElevationTags.cs" Link="Core\Drawing\ExteriorElevationTags.cs" />
     <Compile Include="..\StingTools\Core\Drawing\SheetNumberEngine.cs" Link="Core\Drawing\SheetNumberEngine.cs" />
     <Compile Include="..\StingTools\Core\Drawing\SheetNumberTokens.cs" Link="Core\Drawing\SheetNumberTokens.cs" />
+    <!-- DTW-195/204/205: production-run report wording. -->
+    <Compile Include="..\StingTools\Core\Drawing\ProductionRunReport.cs" Link="Core\Drawing\ProductionRunReport.cs" />
+    <!-- DTW-200: which recorded renames a restore may still reverse. -->
+    <Compile Include="..\StingTools\Core\Drawing\SheetRestorePlanner.cs" Link="Core\Drawing\SheetRestorePlanner.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\DrawingQaRules.cs" Link="Core\Drawing\DrawingQaRules.cs" />
     <Compile Include="..\StingTools\BIMManager\ExportRegisterUpsert.cs" Link="BIMManager\ExportRegisterUpsert.cs" />
     <Compile Include="..\StingTools\BIMManager\TransmittalRecord.cs" Link="BIMManager\TransmittalRecord.cs" />
     <Compile Include="..\StingTools\Core\Drawing\AnnotationPackLayering.cs" Link="Core\Drawing\AnnotationPackLayering.cs" />
     <Compile Include="..\StingTools\Core\Drawing\RuleFamilyFilter.cs" Link="Core\Drawing\RuleFamilyFilter.cs" />
     <Compile Include="..\StingTools\Core\Drawing\Utf8Mojibake.cs" Link="Core\Drawing\Utf8Mojibake.cs" />
     <Compile Include="..\StingTools\Core\Plumbing\InvertMath.cs" Link="Core\Plumbing\InvertMath.cs" />
+    <!-- Drainage / supply schematic rules: real stacks, real vents, Level labels,
+         paper-scaled glyphs, collision-free layout, honest pressure labels. -->
+    <Compile Include="..\StingTools\Core\Plumbing\SchematicLayoutMath.cs" Link="Core\Plumbing\SchematicLayoutMath.cs" />
     <!-- D-7: the purpose -> view-kind table. DrawingProducer and
          GenerateFromScopeBoxesCommand call this same file, so
          DrawingPurposeViewKindTests exercises the code that runs in Revit. -->
     <Compile Include="..\StingTools\Core\Drawing\DrawingPurposeViewKind.cs" Link="Core\Drawing\DrawingPurposeViewKind.cs" />
+    <!-- Which view templates the drawing types name and how each is made.
+         ViewTemplatesCommand phase 3 walks this same plan, so
+         DrawingTemplateCatalogueTests proves every shipped viewTemplateName is created. -->
+    <Compile Include="..\StingTools\Core\Drawing\DrawingTemplateCatalogue.cs" Link="Core\Drawing\DrawingTemplateCatalogue.cs" />
     <!-- D-4 / D-5: routing matcher + audit, and slot geometry. DrawingDispatcher
          and DrawingTypeValidator call these same files, so
          DrawingCatalogueGateTests gates the shipped JSON with runtime code. -->
     <Compile Include="..\StingTools\Core\Drawing\DrawingRoutingMatcher.cs" Link="Core\Drawing\DrawingRoutingMatcher.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\DrawingOverrideSource.cs" Link="Core\Drawing\DrawingOverrideSource.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\CatalogueIds.cs" Link="Core\Drawing\CatalogueIds.cs" />
+    <Compile Include="..\StingTools\BIMManager\DrawingTypeExcelEngine.cs" Link="BIMManager\DrawingTypeExcelEngine.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\DrawingRouteRequests.cs" Link="Core\Drawing\DrawingRouteRequests.cs" />
+    <!-- Board name + per-board sheet keys. PanelViewSchedule and PanelDoorDiagram call this same file. -->
+    <Compile Include="..\StingTools\Core\Drawing\BoardNaming.cs" Link="Core\Drawing\BoardNaming.cs" />
     <Compile Include="..\StingTools\Core\Drawing\DrawingSlotGeometry.cs" Link="Core\Drawing\DrawingSlotGeometry.cs" />
     <!-- Scope-box planner: grammar, sizing, seed choice, tiling, saved plan and colours.
          ScopeBoxPlannerDialog and the ScopeBox_* commands call these same files. -->
@@ -251,7 +332,61 @@
     <Compile Include="..\StingTools\Core\Drawing\ScopeBoxSizing.cs" Link="Core\Drawing\ScopeBoxSizing.cs" />
     <Compile Include="..\StingTools\Core\Drawing\ScopeBoxPlanner.cs" Link="Core\Drawing\ScopeBoxPlanner.cs" />
     <Compile Include="..\StingTools\Core\Drawing\ScopeBoxStyle.cs" Link="Core\Drawing\ScopeBoxStyle.cs" />
+    <!-- Match lines between (possibly overlapping, turned) scope boxes, and which
+         views pair. MatchLineEngine calls this same file. -->
+    <Compile Include="..\StingTools\Core\Drawing\MatchLineGeometry.cs" Link="Core\Drawing\MatchLineGeometry.cs" />
+    <!-- "Duplicate as Dependent" decisions. DrawingProducer calls this same file. -->
+    <Compile Include="..\StingTools\Core\Drawing\DependentViewPlanner.cs" Link="Core\Drawing\DependentViewPlanner.cs" />
+    <!-- DTW-114: which annotation passes production runs on a new / already-produced view. -->
+    <Compile Include="..\StingTools\Core\Drawing\ProductionAnnotationPolicy.cs" Link="Core\Drawing\ProductionAnnotationPolicy.cs" />
+    <!-- Production commands' inputs inside a workflow preset. The Produce commands call this same file. -->
+    <Compile Include="..\StingTools\Core\Drawing\HeadlessProductionInputs.cs" Link="Core\Drawing\HeadlessProductionInputs.cs" />
     <Compile Include="..\StingTools\Core\Drawing\DrawingTypeActions.cs" Link="Core\Drawing\DrawingTypeActions.cs" />
+    <!-- DTW-82: the Drawing Self-Test's rows, CSV and binding-list mirror of tools/drawing_binding_contract.json. -->
+    <Compile Include="..\StingTools\Core\Drawing\DrawingSelfTestModel.cs" Link="Core\Drawing\DrawingSelfTestModel.cs" />
+    <!-- Production gaps: the per-discipline plan routing (wizard / HVAC per-level / Produce & Export),
+         wizard scope-box renames, temporary template bases, placing an engine-made view on its
+         type's sheet, crop recovery from the context tag, panel sheet-placement mode, and the
+         one-line step message a preset shows instead of a dialog. The plugin calls these same files. -->
+    <Compile Include="..\StingTools\Core\Drawing\DisciplinePlanRouting.cs" Link="Core\Drawing\DisciplinePlanRouting.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\PreflightScope.cs" Link="Core\Drawing\PreflightScope.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\ScopeBoxRenamePattern.cs" Link="Core\Drawing\ScopeBoxRenamePattern.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\TemporaryBaseViews.cs" Link="Core\Drawing\TemporaryBaseViews.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\ExistingViewPlacement.cs" Link="Core\Drawing\ExistingViewPlacement.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\ViewContextTag.cs" Link="Core\Drawing\ViewContextTag.cs" />
+    <!-- fix/dt-producers: the Revit-free decisions behind the producers (level segment,
+         context identity, batch name ledger, unique view name, section from box, match-line
+         upkeep, link levels, elevation faces). DrawingProducer and the commands call these files. -->
+    <Compile Include="..\StingTools\Core\Drawing\LevelSegmentResolver.cs" Link="Core\Drawing\LevelSegmentResolver.cs" />
+    <!-- DTW-99: which (drawing type, level) pairs a scope box already produces. -->
+    <Compile Include="..\StingTools\Core\Drawing\PerLevelBoxCoverage.cs" Link="Core\Drawing\PerLevelBoxCoverage.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\ProductionContextKey.cs" Link="Core\Drawing\ProductionContextKey.cs" />
+    <!-- DTW-118/123: the ids read back out of a context stamp. -->
+    <Compile Include="..\StingTools\Core\Drawing\ProductionContextIds.cs" Link="Core\Drawing\ProductionContextIds.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\BatchNameLedger.cs" Link="Core\Drawing\BatchNameLedger.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\BatchScopeDepth.cs" Link="Core\Drawing\BatchScopeDepth.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\ViewNameUniquifier.cs" Link="Core\Drawing\ViewNameUniquifier.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\SectionFromBox.cs" Link="Core\Drawing\SectionFromBox.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\MatchLineUpkeep.cs" Link="Core\Drawing\MatchLineUpkeep.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\ElevationFaces.cs" Link="Core\Drawing\ElevationFaces.cs" />
+    <Compile Include="..\StingTools\Core\Mep\LinkLevelMapper.cs" Link="Core\Mep\LinkLevelMapper.cs" />
+    <Compile Include="..\StingTools\Core\LevelSnapBand.cs" Link="Core\LevelSnapBand.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\LevelMapCacheKey.cs" Link="Core\Drawing\LevelMapCacheKey.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\ScopeBoxNameAudit.cs" Link="Core\Drawing\ScopeBoxNameAudit.cs" />
+    <!-- DTW-122: skip-empty-levels counts linked models for non-MEP plans. -->
+    <Compile Include="..\StingTools\Core\Mep\LinkedModelLevels.cs" Link="Core\Mep\LinkedModelLevels.cs" />
+    <!-- DTW-112: the DWG fixture bridge's re-run dedup. -->
+    <Compile Include="..\StingTools\Core\Placement\DwgCaptureDedup.cs" Link="Core\Placement\DwgCaptureDedup.cs" />
+    <Compile Include="..\StingTools\Core\Panels\PanelSheetPlacementMode.cs" Link="Core\Panels\PanelSheetPlacementMode.cs" />
+    <!-- Revit-free halves of fix/review-six: Seeds_Build's preset mode, and which stamped
+         sheets Produce & Export covers. -->
+    <Compile Include="..\StingTools\Core\Symbols\SeedBuildPresetMode.cs" Link="Core\Symbols\SeedBuildPresetMode.cs" />
+    <Compile Include="..\StingTools\Core\Drawing\ExportSheetScope.cs" Link="Core\Drawing\ExportSheetScope.cs" />
+    <Compile Include="..\StingTools\Core\StepMessage.cs" Link="Core\StepMessage.cs" />
+    <!-- Inputs a command reads from a workflow step's params instead of a dialog
+         (Place Fixtures, Auto-drop, the Calc_* / Cable commands, sprinkler hydraulics,
+         BOQ and COBie export). Those commands call this same file. -->
+    <Compile Include="..\StingTools\Core\PresetStepInputs.cs" Link="Core\PresetStepInputs.cs" />
     <None Include="..\StingTools\Data\STING_DRAWING_TYPES.json" Link="Data\STING_DRAWING_TYPES.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
@@ -327,6 +462,7 @@
     <Compile Include="..\StingTools\Core\Materials\MaterialCodeStampPlanner.cs" Link="Core\Materials\MaterialCodeStampPlanner.cs" />
     <Compile Include="..\StingTools\Core\WorkflowPresetModel.cs" Link="Core\WorkflowPresetModel.cs" />
     <Compile Include="..\StingTools\Core\WorkflowPresetOverride.cs" Link="Core\WorkflowPresetOverride.cs" />
+    <Compile Include="..\StingTools\Core\WorkflowStepGates.cs" Link="Core\WorkflowStepGates.cs" />
     <Compile Include="..\StingTools\Core\Materials\MaterialWorkScan.cs" Link="Core\Materials\MaterialWorkScan.cs" />
     <!-- IM-15: config-driven revision scheme. Kept Revit-free so the P→C default and the
          per-appointment override are provable without a Revit host. -->
@@ -345,8 +481,20 @@
     <Compile Include="..\StingTools\Photometrics\LdtParser.cs" Link="Photometrics\LdtParser.cs" />
     <Compile Include="..\StingTools\IfcResults\IfcSpaceMatcher.cs" Link="IfcResults\IfcSpaceMatcher.cs" />
     <Compile Include="..\StingTools\Core\Plumbing\MedicalGasFixtures.Rule.cs" Link="Core\Plumbing\MedicalGasFixtures.Rule.cs" />
+    <!-- MG-1 / MG-2: the seed POCO (so renamedFrom binds through the real model), the
+         rename planner, and the medical-gas type -> gas map. All Revit-free. -->
+    <Compile Include="..\StingTools\Core\Symbols\SymbolDefinition.cs" Link="Core\Symbols\SymbolDefinition.cs" />
+    <Compile Include="..\StingTools\Core\Symbols\SeedTypeRenames.cs" Link="Core\Symbols\SeedTypeRenames.cs" />
+    <Compile Include="..\StingTools\Core\Symbols\SeedFollowTypeRule.cs" Link="Core\Symbols\SeedFollowTypeRule.cs" />
+    <Compile Include="..\StingTools\Core\Symbols\SeedFollowTypeCatalog.cs" Link="Core\Symbols\SeedFollowTypeCatalog.cs" />
+    <Compile Include="..\StingTools\BIMManager\RevisionIssueTargets.cs" Link="BIMManager\RevisionIssueTargets.cs" />
+    <Compile Include="..\StingTools\Core\Plumbing\MedGasSeedTypeMap.cs" Link="Core\Plumbing\MedGasSeedTypeMap.cs" />
     <!-- ELEC-8: rdf:ID allocation for the ETAP hand-off (circuit numbers repeat per panel). -->
     <Compile Include="..\StingTools\Commands\Electrical\Export\CimIdAllocator.cs" Link="Commands\Electrical\Export\CimIdAllocator.cs" />
+    <!-- CAD-2: interactive DWG pickers + type factory width matching (Revit-free half). -->
+    <Compile Include="..\StingTools\Model\DwgPickGeometry.cs" Link="Model\DwgPickGeometry.cs" />
+    <!-- P3: which MEP disciplines one element counts towards (LevelsByDiscipline's single pass). -->
+    <Compile Include="..\StingTools\Core\Mep\MepPresenceClassifier.cs" Link="Core\Mep\MepPresenceClassifier.cs" />
   </ItemGroup>
 
 </Project>
