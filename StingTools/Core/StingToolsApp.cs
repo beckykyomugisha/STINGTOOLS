@@ -60,12 +60,17 @@ namespace StingTools.Core
                 LogAssemblyEnvironment();
 
                 // --- LICENSE GATE (hard lock) -------------------------------
-                // No valid machine-bound license => register only an
-                // "Activate STING" button and load nothing else.
+                // Switched off while LicenseGate.Enforced is false: IsLicensed is
+                // then always true and none of the branches below do anything.
+                if (!StingTools.Core.Licensing.LicenseGate.Enforced)
+                    StingLog.Info("Licence check switched off in this build (LicenseGate.Enforced = false).");
+                // No valid licence (machine-bound or portable) and the 90-day
+                // trial is over => register only an "Activate STING" button
+                // and load nothing else.
                 if (!StingTools.Core.Licensing.LicenseGate.IsLicensed)
                 {
                     StingLog.Warn("STING not licensed (" + StingTools.Core.Licensing.LicenseGate.Status.Message +
-                                  ") machineCode=" + StingTools.Core.Licensing.LicenseGate.MachineCode +
+                                  ") machineCode=" + StingTools.Core.Licensing.MachineFingerprint.Stable +
                                   " — panels withheld; Activate button only.");
                     try { EnsureStingRibbonTab(application); RegisterActivationButton(application); }
                     catch (Exception lex) { StingLog.Warn("Activation button: " + lex.Message); }
@@ -93,13 +98,17 @@ namespace StingTools.Core
                 // Report which licence this machine is running. Fire-and-forget
                 // and entirely advisory — the licence is verified offline above
                 // and does not depend on this call succeeding, or happening at
-                // all. Opt out with STING_LICENSE_PRESENT=0.
-                try
+                // all. Opt out with STING_LICENSE_PRESENT=0. Skipped entirely
+                // while licensing is switched off (LicenseGate.Enforced).
+                if (StingTools.Core.Licensing.LicenseGate.Enforced)
                 {
-                    StingTools.Core.Licensing.LicensePresenter.PresentInBackground(
-                        application.ControlledApplication.VersionNumber);
+                    try
+                    {
+                        StingTools.Core.Licensing.LicensePresenter.PresentInBackground(
+                            application.ControlledApplication.VersionNumber);
+                    }
+                    catch (Exception pex) { StingLog.Warn("License presentation: " + pex.Message); }
                 }
-                catch (Exception pex) { StingLog.Warn("License presentation: " + pex.Message); }
 
                 // Pack 7 — wire the DocumentChanged cascade handler (room
                 // renumbers, level changes, sheet ISO violations). Gated by
@@ -144,6 +153,15 @@ namespace StingTools.Core
                 RegisterLpsPanel(application);
                 RegisterSustainabilityPanel(application);
                 RegisterCopilotPanel(application);
+
+                // During the built-in trial the full plugin loads, but the user still needs a
+                // way to paste a licence before the trial ends — keep the Activate button.
+                if (StingTools.Core.Licensing.LicenseGate.Status.IsTrial)
+                {
+                    StingLog.Info("STING running on trial: " + StingTools.Core.Licensing.LicenseGate.Status.Message);
+                    try { RegisterActivationButton(application); }
+                    catch (Exception aex) { StingLog.Warn("Activation button (trial): " + aex.Message); }
+                }
 
                 // Register the real-time auto-tagger (IUpdater) — starts disabled
                 StingAutoTagger.Register(application);
@@ -695,7 +713,12 @@ namespace StingTools.Core
         /// Elements skipped during auto-tagging due to workset ownership are retried here.</summary>
         private static void OnDocumentSynchronizedWithCentral(object sender,
             Autodesk.Revit.DB.Events.DocumentSynchronizedWithCentralEventArgs e)
-            => RetryAfterCentralRefresh(e.Document, "sync-to-central");
+        {
+            RetryAfterCentralRefresh(e.Document, "sync-to-central");
+            // ED-03 (DSCH-27): workset ownership is current after a sync; record who
+            // checked out or released a workset since the last sync in team activity.
+            WorksetChangeNotifier.CheckWorksetChanges(e.Document);
+        }
 
         /// <summary>
         /// TAGACC-17: Reload Latest also brings in other users' SEQ counters and tags, so it
@@ -1288,18 +1311,11 @@ namespace StingTools.Core
                     }
                     catch (Exception tEx) { StingLog.Warn($"WorkflowScheduler.LoadFromConfig: {tEx.Message}"); }
 
+                    // DSCH-40: queued presets (these, AUTO_RUN_WORKFLOW_ON_OPEN above, and
+                    // compliance-fall / warning-threshold triggers mid-session) are drained on
+                    // Idling by WorkflowTriggerDrainJob. This block used to dequeue one preset
+                    // and set a parameter without raising the command, so it never ran.
                     WorkflowScheduler.CheckDocumentOpenTriggers(e.Document);
-                    while (WorkflowScheduler.HasPendingPresets)
-                    {
-                        string presetName = WorkflowScheduler.DequeuePendingPreset();
-                        if (!string.IsNullOrEmpty(presetName))
-                        {
-                            StingLog.Info($"WorkflowScheduler: executing queued preset '{presetName}'");
-                            UI.StingCommandHandler.SetExtraParam("WorkflowPresetName", presetName);
-                            // Actual execution happens via ExternalEvent in StingCommandHandler
-                            break; // Execute one at a time; remaining will execute on next idle
-                        }
-                    }
                 }
                 catch (Exception wsEx)
                 {
@@ -1553,6 +1569,7 @@ namespace StingTools.Core
                     int warnCount = doc.GetWarnings()?.Count ?? 0;
                     briefing.AppendLine($"\nModel Warnings: {warnCount}");
                     if (warnCount > 100) { briefing.AppendLine("  (HIGH warning count — run Warnings Auto-Fix)"); hasAlerts = true; }
+                    WorkflowScheduler.CheckWarningThresholdTriggers(doc, warnCount);
                 }
                 catch (Exception wEx) { StingLog.Warn($"Morning briefing warnings: {wEx.Message}"); }
 
@@ -2088,6 +2105,13 @@ namespace StingTools.Core
             try { Planscape.Docs.Workflow.AuditLog.Shutdown(); }
             catch (Exception ex) { StingLog.Warn($"AuditLog shutdown: {ex.Message}"); }
             StingMcpServer.Stop();
+            // DSCH-27: with PERF_TRACKING_ENABLED the tracker collected timings that
+            // nothing ever showed. Write the session report to the log before closing it.
+            if (PerformanceTracker.Enabled)
+            {
+                try { StingLog.Info(PerformanceTracker.GetReport()); }
+                catch (Exception ex) { StingLog.Warn($"PerformanceTracker report: {ex.Message}"); }
+            }
             StingLog.Shutdown();
             return Result.Succeeded;
         }
@@ -2325,7 +2349,7 @@ namespace StingTools.Core
                 "STING_Activate", "Activate\nSTING",
                 Assembly.GetExecutingAssembly().Location,
                 "StingTools.Commands.Licensing.ActivateStingCommand")
-            { ToolTip = "Activate STING Tools on this machine." };
+            { ToolTip = "Activate STING Tools on this machine, or see how many trial days are left." };
             panel.AddItem(data);
         }
 

@@ -10,7 +10,7 @@
       "corporateBaseline": "built-in TagConfig.LoadDefaults()",
       "mergeKey": "whole-file replace of the keys present",
       "readBy": "StingTools.Core.TagConfig.LoadFromFile",
-      "purpose": "Six-building campus LOC codes (BLD1..BLD6 + EXT) and per-building sequence grouping. The tag scheme's volume map depends on these codes existing."
+      "purpose": "Six-building campus LOC codes (BLD1..BLD6 + EXT) and per-building sequence grouping. The tag scheme's volume map depends on these codes existing. Deployed with this folder: StingTools.Core.ProjectConfigLocator reads it from _BIM_COORD/ on document open. A project_config.json beside the .rvt takes precedence and shadows it, so do not copy a second one next to the model."
     },
     {
       "file": "tag_schemes.json",

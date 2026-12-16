@@ -34,6 +34,36 @@ Review of the electrical module (everything since PR #976 / #977, branch `claude
 - Found on the live KUT build: Batch Tag on `Kampala Uganda - Interior_v26_detached.rvt`, a model Load Shared Parameters had never run on, spent 99 s and reported *Tagged 0 of 3,121*, a NOT WRITTEN block per category and token, and 100 "malformed tag '-------'" warnings. The cause was one line at the bottom of the report.
 - `BatchTagCommand.ProbeTokenBindings` checks one element per category for every token parameter, before the mode picker. `Core/TokenBindingPreflight` decides: no category can hold a tag → refused in one dialog ("run Load Shared Parameters on THIS model"); some categories cannot → named, largest first, in the picker status line and the log; nothing probed → the run is not blocked on the pre-flight's own lack of information.
 - Tests: `TokenBindingPreflightTests` (6). The wiring test fails against the previous `BatchTagCommand.cs` and passes with the change. Build 0/0. **Not run in Revit** — check: open a model without STING parameters and run Batch Tag; expect the refusal dialog within a second.
+#### Completed (Drawing production round 11: what the first in-Revit Self-Test found, 2026-10-02)
+
+The first real Drawing Self-Test run (Revit 2025, `011026_detached`, 6 pass / 40 fail) was
+reviewed line by line. Most fails were a model that had never run Load Shared Parameters; the
+rest were real defects, fixed on `fix/dt-r11` (DTW-229..238; worklog has the detail):
+
+- **Illegal Revit names.** Revit refuses `\ : { } [ ] | ; < > ? ` ~` in element names. 263 of
+  the 287 corporate AEC filters, the managed view templates (`STING:{pack}:{ViewType}`), the
+  production schedules (`… 1:100`), the legacy template filters (`STING - Disc: …`) and the
+  Excel drafting-view names all used them, so none of those could be created. One Revit-free rule,
+  `Core/Drawing/RevitNameRules` (Sanitize / Candidates / Matches / LookupComparer), now names and
+  finds them; managed templates are `STING MANAGED - {pack} - {ViewType}` via
+  `Core/Drawing/ManagedTemplateNames`, with the old form still recognised.
+- **Extensible Storage units.** Six schemas declared double fields without `SetSpec`, so
+  `Schema.Finish()` threw and nothing behind them was ever stored (crop record, compliance
+  baseline, cost-rate override v1/v2, Fohlio snapshot v2, PBR state). Fixed in place via
+  `Core/Storage/StingEsUnits`; a source-scanning test fails on any new one.
+- **Null template id.** `ManagedTemplateSyncer.EnsureTemplate` passed a cache-miss null to
+  `GetElement`; `IsUsable` now guards it. Detail Level and Scale are left to a view template that
+  controls them.
+- **Match lines (DTW-56).** `Lines` does not allow bound parameters, so the keys moved to
+  Extensible Storage (`StingMatchLineSchema`, `MatchLineKeys`); the parameters stay as a read
+  fallback. Self-Test now round-trips the keys instead of failing on the binding.
+- **Sheet numbers.** A known token with no value prints `XX` instead of staying in braces; the
+  project code falls back to `PRJ_ORG_PROJECT_CODE_TXT`.
+- **Schedule slots.** Placement reads the schedule back and corrects the 2 mm offset.
+- **Self-Test section k** probes, in Revit, which names are refused — including the Scope Box
+  Planner's `::` names (DTW-239, open).
+
+Plugin build 0 / 0; StingTools.Tags.Tests and the quick CI gates pass. Not yet re-run in Revit.
 
 #### Completed (TAGFAM-9 measured in Revit 2025: 163 → 36 parameters per door tag, 2026-10-01)
 
@@ -540,6 +570,33 @@ DRAW-9 stays open in the ROADMAP until it is.
   declares parameters that exist). Two of those fail against the previous config and pass now.
   `DrawingTypeTagFamilyGateTests.CreatorFamilyNames` includes declared families as the runtime does.
   Plugin build 0 errors / 0 warnings. **Not yet run in Revit.**
+#### Completed (90-day trial and portable licences, 2026-09-30)
+
+Installing STING on a second PC no longer starts at a locked screen.
+
+- **Built-in 90-day trial.** With no valid licence, `LicenseGate` falls back to
+  `TrialPolicy` (Revit-free, tested). The trial starts on the first launch that needs it,
+  so a licensed machine never starts one. `TrialStore` keeps the stamp in two places,
+  `ProgramData\Planscape\StingTools\trial.dat` and `HKCU\Software\Planscape\StingTools`, and
+  reads the earliest start of the two. A hand-edited stamp fails its seal and ends the trial;
+  a clock set backwards does not add days. Deleting both copies restarts it — the trial is a
+  convenience, not a lock. The full plugin loads during the trial, with the Activate button
+  kept on the ribbon to show days left and take a licence.
+- **Portable licences.** A signed licence with `machineCode` `"*"`
+  (`LicensePayload.AnyMachine`) is valid on any PC until it expires. Issue one with
+  `StingLicenseIssuer issue --any-machine --name "…"`. It is still RSA-signed, so it cannot
+  be forged or extended; the expiry is the control.
+- **90 days by default.** The issuer's `--days` now defaults to 90 (was 365) and rejects a
+  non-numeric or out-of-range value instead of crashing.
+- **Installer.** `deploy/install.ps1` copies a `*.lic` found beside it (or `-Licence <path>`)
+  to where `LicenseGate` reads it, so a portable licence in the zip activates each PC.
+- The startup log now records the Stable machine code (what the dialog shows), not Current.
+
+Not changed: licences issued from planscape.build (`functions/api/license/issue.ts`) are
+still machine-bound, 365 days for paid plans. Tests: 26 pass in `StingTools.Licensing.Tests`
+(13 new — portable accept/expire/forgery, trial day 89/90, clock rollback, edited and
+copied stamps). Plugin and issuer build 0/0. The trial and portable paths have not yet been
+run inside Revit.
 
 #### Completed (TAGACC-16 / 17, 2026-09-29)
 
@@ -26643,6 +26700,160 @@ Build 0/0; Tags.Tests 5,530; `run_ci_gates.py --quick` 36/36; checksums OK. Not 
 
 Build 0/0; Tags.Tests 5,626; `run_ci_gates.py --quick` 36/36; checksums OK.
 
+#### Completed (Data-schema drift: one registry, gated in CI, nine review rounds — branch `claude/data-schema-drift-validators-a30f10`, 2026-10-01)
+
+`tools/validate_data_schemas.py` failed on `main` (`cost_rates_5d.csv` header mismatch:
+D6 had inserted `PROD`) and ran in no workflow. It now runs on every PR and push in
+`stingtools-plugin.yml` → *Validate data files*, preceded by a self-test that plants 29
+defects in temp copies of real files and fails if any goes uncaught. Full record:
+`docs/WORKLOG_DATA_SCHEMAS.md`; contributor note: `docs/DATA_SCHEMAS.md`.
+
+- **PROD kept** and declared (schema v2): it is the most specific rate key (DISC|PROD, D6).
+  `BOQ/Rates/CostRateCsv` is the one parser for the cost card, by header name; the
+  **5D Cost Trace had lost every rate** (it read the discipline letter as the USD rate),
+  and the Cost File Browser rejected the shipped format and claimed an override it never
+  applied (DSCH-1). `CostRateCsvTests` replays the column insertion.
+- **One source of truth**: `tools/data_schemas.json` registers all 633 files under
+  `StingTools/Data`, `project-templates`, `GUIDES/kibale-project-config` and `tools/` —
+  197 with a full schema (CSV columns pinned; JSON keys derived from the C# class,
+  including `[JsonProperty]` names, private aliases, fields, inheritance and partial
+  classes), 211 structural (UTF-8, line endings, strict JSON with no duplicate keys),
+  225 non-data. An unregistered file fails with the `--scaffold` command to run.
+  Also: per-row field counts, `minFields`, `refersTo` / `valueRefersTo` to
+  `MR_PARAMETERS.txt`, `docKeys` with reasons, unique file names under Data, and a stale
+  `alsoAllowed` entry fails.
+- **Eleven tools/ checks that ran in no workflow are gated**; `binding_simulator.py` gains
+  a ratchet and its stale baseline is refreshed.
+- **Silent defects fixed** (each was a value that loaded as nothing): MEP symbol
+  catalogue read in the ISO layout (no view ever matched); all 191 ArchiCAD IFC property
+  mappings unbound (plus a U-value typo and IFC booleans); routing separation rules and
+  corridor bands bound no snake_case key (separation never checked); two families never
+  got `MAT_COST_SUPPLY_NR` / `STING_EMB_CARBON_NR`; `CST_CALC_BLOCKS_NR` never
+  evaluated; material-class regexes split by a comma; BOQ client vocabulary never loaded;
+  sector-pack OH&P to a key nothing reads; electrical snapshot and demand-factor report
+  read keys their files lack; lift carbon hours; classification standard read from the
+  wrong folder; auto-tagger disc filter from a JSON array; material schema checks read
+  nothing; a project rate card (priority 87) is outranked by the CSV unless a rate policy re-ranks it (DSCH-23); duplicate `WORKFLOW_PlumbingDesign`
+  labels; mixed line endings; a shadowed pump catalogue renamed to an example.
+- A geometry-aware separation refinement was **reverted** after review (it relaxed real
+  checks); the conservative rule stands — DSCH-22.
+
+Build 0/0; `run_ci_gates.py --quick` 50/50; all 16 unit-test projects green. Nothing was
+run in Revit: 16 checks are listed under NEEDS REVIT CHECK in the worklog. Open items:
+ROADMAP DSCH-1..22.
+
+#### Completed (Data-schema open items DSCH-1..23 implemented — branch `claude/data-schema-drift-validators-a30f10`, 2026-10-01)
+
+The items the data-schema PR had recorded were worked rather than left open. Detail and
+the per-item table: `docs/WORKLOG_DATA_SCHEMAS.md` → *Implementing the open DSCH items*.
+
+- **One owner per value.** Electrical (aluminium factor, MCB/MCCB breaker lists, AIC
+  margin, LPS risk/Cd/SPD, arc-flash PPE categories, carbon hours), plumbing (supply
+  velocity / pressure drop, drainage minimum gradient, Manning n by material, TMV limits,
+  pressure-regime `standard`, healthcare specialist defaults) and BIM/config (one project BEP
+  path, tag placement default, family-library source, seed swap candidates, brand fonts,
+  `projectTypePresets`) now read their data files. Where data and a code constant disagree on
+  an engineering value, the code value is kept and the difference logged (DSCH-25).
+- **Pricing.** The Cost File Browser's override prices (DSCH-1); a project rate card outranks
+  the corporate CSV (priority 93, DSCH-23); both material libraries carry
+  `MAT_COST_UNIT_OF_MEASURE`, and a library rate in another unit is refused (DSCH-16).
+- **Separation** distinguishes a crossing (two horizontal runs, perpendicular, intersecting in
+  plan) from parallel and vertical runs — `Core/Routing/SeparationGeometry`, Revit-free, tested
+  over every shipped pair (DSCH-22).
+- **Reading data.** `Core/NumberText` parses machine text invariant-first at ~96 sites;
+  `Core/CsvTable` reads single-table CSVs by column name; the readers of ~40 pinned CSVs were
+  converted, fixing four latent mis-reads (the material duplicate check flagged 801 / 439 false
+  duplicates by reading `SOURCE_SHEET`). The schema gate now fails a data row pinned as a header (DSCH-2).
+- **Gates.** Dual-owner (5 formula rows C# also computes, deleted), QS NRM2 review harness and
+  declared-but-uncalled (8 min → 2 s, named baseline) now run in CI. The hand-written JSON
+  Schemas, two dead data files and three orphans (moved to `docs/reference/`) are gone; KUT's
+  `project_config.json` ships where readers look, and the old location is forbidden.
+
+Not run in Revit: seven checks under *NEEDS REVIT CHECK (open-items batch)*. Open:
+ROADMAP DSCH-24..29.
+
+#### Completed (DSCH-24..29 decided by specialist review and implemented — branch `claude/data-schema-drift-validators-a30f10`, 2026-10-01)
+
+Four specialist reviews (electrical, public health / healthcare MEP, quantity surveying, software
+architecture) decided the open data-schema items with cited evidence. All decisions were
+implemented on seven parallel branches and merged. Detail: `docs/WORKLOG_DATA_SCHEMAS.md`, section
+*Specialist decisions on DSCH-24..29*.
+
+- **Safety bug fixed**: breaker selection returned the largest standard rating when the load
+  exceeded it, so a 500 A NEC load was given 400 A and a 200 A Circuit Wizard circuit a 125 A MCB,
+  with no warning. It now refuses. NEC ratings are the full Table 240.6(A) list (15-6000 A), held
+  only in `STING_WIRE_TABLES.json`.
+- **Arc-flash labels** no longer print a PPE category beside the incident energy (NFPA 70E
+  130.5(H)). They carry a Z535 WARNING / DANGER header and a DRAFT line. One colour set, by energy
+  band, with no green.
+- **Water safety**: TMV limits by outlet and scheme (healthcare baths at 42-44 C no longer fail);
+  USP <797>/<800> pressure per room; dead legs from HTM 04-01 (3 m spur, 2 m blended) instead of six
+  unsourced figures; `Plumb_TMVRegister` no longer marks every TMV as passing.
+- **Design wind** per design day; 4.0 m/s assumed and flagged until site data is entered.
+- **Pricing**: Nil and Incl. can be declared in a rate cell; a bare 0 no longer discards the
+  category rate. The COBie cost-code provider, which never decided a price, is deleted. The BCC
+  5D grids show the real rate file instead of demo rates.
+- **IFC**: one pset map shared by plugin and server. The server's tag lookup named a parameter
+  that does not exist and always fell back.
+- **Dead code**: 35 uncalled members deleted; 10 wired (compliance-fall and warning-threshold
+  triggers, workset activity, scale multipliers, SEQ range flagging, ceiling finish offset, box
+  pre-flight, discipline profiles, performance log, chase offset); 9 verified test oracles.
+  Baseline 53 to 0.
+
+Unconfirmed figures ship with a `verify` note (ROADMAP DSCH-41). Not run in Revit: ten checks under
+*NEEDS REVIT CHECK (specialist batch)*. Open: ROADMAP DSCH-30..41.
+
+#### Completed (DSCH-30..42 code-only follow-ups — branch `claude/data-schema-drift-validators-a30f10`, 2026-10-01)
+
+Every open data-schema item that needs only code, on eight parallel branches. Detail:
+`docs/WORKLOG_DATA_SCHEMAS.md`, section *Code-only follow-ups DSCH-30..42*.
+
+- **Electrical**: NEC 240.4(B)/(C) conductor rules in every NEC sizing path; 240.4(D) upsizes the
+  conductor instead of returning a breaker below the sizing current (a 17 A continuous load got
+  20 A on 12 AWG); the Circuit Wizard no longer re-sizes NEC circuits to BS 7671 at Create; one
+  `ElectricalStandardId.IsNec` predicate; Z535 safety-alert symbol on arc-flash labels.
+- **Water safety**: Scottish SHTM 04-01 TMV limits (bath 43 C) selected by
+  `PRJ_ORG_HEALTH_HTM_REGION_TXT`; five TMV parameters defined so measurements reach the check;
+  USP ante-room and C-SCA rooms audited; one owner for pharmacy ventilation.
+- **Cost**: provisional sums record Defined / Undefined (NRM2 2.9) through to both exports; the
+  element rate-override storage (ES v3) can hold Nil / Included without deleting old entries.
+- **Tagging and workflow**: SEQ allocation honours `SEQ_RANGE_ALLOCATION` and refuses past the
+  maximum; queued workflow presets now actually run (on Idling); Fix Duplicates can no longer
+  write a duplicate.
+- **IFC**: STING `DEMOLISHED` and IFC `DEMOLISH` translate both ways in plugin and server.
+- **Parameters (DSCH-42)**: 56 lookups that silently read and wrote nothing are mapped, defined or
+  deleted, including the Batch Tag token-lock check; `tools/check_ext_keys.py` gates them.
+  Parameter descriptions now sync from MR_PARAMETERS.txt (150 drifted rows corrected).
+- **Gates**: a wide declared-but-uncalled scan under its own ratchet (60).
+
+Not run in Revit: ten checks under *NEEDS REVIT CHECK (code-only batch)*. Open: ROADMAP DSCH-34,
+37, 41, 43..47.
+
+#### Completed (Open DSCH items 34..47 implemented — branch `claude/data-schema-drift-validators-a30f10`, 2026-10-02)
+
+Every remaining data-schema item, worked by specialist agents on seventeen parallel branches.
+Detail: `docs/WORKLOG_DATA_SCHEMAS.md`, section *Open items implemented: DSCH-34..47*.
+
+- **Electrical standards data corrected against NFPA's own text**: NEC 240.6(A) (10 A, fuse extras),
+  seven Table 310.16 cells, the 310.15(B)(1)(1) ambient correction and 250.66. Copper-clad aluminium
+  is supported for NEC and refused by name for BS 7671; every conductor material goes through one
+  reader, so "ALUMINIUM" is no longer sized as copper.
+- **Silent failures fixed**: every Material Hub button (dead since May), the Sustainability gate's
+  empty input, the spare-ways and pipe-gradient warnings (dead since April), water savings credited
+  to unmodelled fixtures, a BOQ server push that failed on Postgres, Bonsai inventing MEP inputs.
+- **Cost**: NOT MEASURED categories from data; Nil / Included in the row menu; PC sums filed as PC
+  sums and synced; star rates price variations.
+- **Water and healthcare**: TMV3 and SHTM limits confirmed from NHS D 08 / SHTM 04-01; paediatric
+  baths checked in Scotland; Wales recorded as adopting HTM 04-01; TMV test results importable.
+- **Climate**: ASHRAE design wind for all 42 sites, with station and edition.
+- **IFC**: the 65 unconfirmed map rows resolved against buildingSMART (45 moved to STING property
+  sets); ArchiCAD import reads IFC4 then IFC2X3 names in order; all 13 IDS valid IDS 1.0 in CI.
+- **Parameters**: warning direction and deprecation are fields; MR_PARAMETERS.txt owns descriptions,
+  gated; 762 placeholder descriptions written; one install-hours parameter.
+- **Dead code**: wide ratchet 60 to 0; two new ratchets (instance methods 33, fields 139); ~315 unread
+  GUID constants removed; data-schema gate now also requires exact case for hand-declared keys.
+
+Not run in Revit: twelve checks under *NEEDS REVIT CHECK (open-items batch)*. Open: ROADMAP DSCH-48..53.
 
 #### Completed (Complete Guide review: workflow gates and stale facts, branch `claude/adoring-gates-hxmdln`)
 
@@ -26864,3 +27075,30 @@ Gate OK (100 assertions); overlay `--check` current; 37 KUT tests pass. Not run 
   (project folder follows the local copy in worksharing) must be decided before KUT worksharing.
 - Verification: plugin 0 errors / 0 warnings; Tags 5,736 · Acc 181 · Boq 1,426 · Mep 87 ·
   Planscape.Tests 1,047 passed (19 skipped); KUT document and workflow gates OK. **Not run in Revit.**
+
+#### Completed (Tag Family Audit counts, branch `fix/tagfam-audit-counts`)
+
+- **The audit no longer says loaded families are missing.** It printed "210 .rfa files exist on disk
+  but only 121 loaded", comparing the file count of one folder with the number of *categories*
+  covered. A project that held the whole library still read as ~90 short. It now compares the
+  library with the project family by family, across every root Load Tag Families reads (backups
+  skipped, legacy names folded into their canonical name), reports "Library families in this
+  project: N of M" and names any that are not loaded.
+- **The paragraph BOOL warning follows the declared type.** It called Yes/No storage of
+  `TAG_PARA_STATE_*_BOOL` "legacy" and told users to re-bind, while `MR_PARAMETERS.txt` declares all
+  ten YESNO, so it fired on every correctly bound project. Storage is now judged against the type
+  the file declares; a mismatch or a type holding both storages is still flagged.
+- Revit-free logic in `Tags/TagFamilyAuditCounts.cs`; 13 tests in `TagFamilyAuditCountsTests`,
+  including a check that all ten shipped paragraph BOOLs share one declared type (the audit judges
+  them by the first). The legacy-name test was confirmed to fail with the alias folding removed.
+
+Build 0/0; Tags.Tests 5,639; `run_ci_gates.py --quick` 36/36.
+
+#### Smoke test for the tag library (2026-09-29)
+
+- `docs/TAG_TEST_PROTOCOL.md` gains section L (L1–L7): first load, the already-present
+  prompt, an update that must keep project tag styles, Repair Lib on the committed library,
+  Promote Library's record and retire step with a read-only check that authoring stays
+  local, the shared-drift report, and the downgrade warning. Each names the button, where
+  it is, and the numbers to record. Results table rows and ROADMAP TAGLIB-3 added.
+- The tester guide (Markdown and Word) lists section L.

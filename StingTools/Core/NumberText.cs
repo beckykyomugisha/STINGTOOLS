@@ -38,5 +38,18 @@ namespace StingTools.Core
             value = 0;
             return false;
         }
+
+        /// <summary>Invariant culture only - for text this code wrote itself with
+        /// <see cref="CultureInfo.InvariantCulture"/> (DSCH-9).</summary>
+        public static bool TryParseInvariant(string s, out double value)
+        {
+            value = 0;
+            return !string.IsNullOrWhiteSpace(s)
+                && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        }
+
+        /// <summary><see cref="TryParse(string, out double)"/>, or <paramref name="fallback"/>.</summary>
+        public static double ParseOr(string s, double fallback = 0)
+            => TryParse(s, out double v) ? v : fallback;
     }
 }
