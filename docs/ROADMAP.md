@@ -11,6 +11,7 @@ still open. Rows leave this table when their fix is merged; the worklog keeps th
 | Id | Gap | Evidence | Fix |
 |---|---|---|---|
 | DTW-82 | Nothing merged in the drawing loop has been run in Revit | `docs/WORKLOG_DRAWING_TYPES.md` NEEDS REVIT CHECK | Runnable: DOCS → DRAWING TYPES → **Self-Test** (automated, rolled back) plus `docs/DRAWING_REVIT_TEST_SCRIPT.md` (manual). Its INFO rows decide DTW-56 (Lines), DTW-166, DTW-164, DTW-170 and DTW-172 |
+| DTW-239 | Scope Box Planner names use '::' (STING-AREA::, STING-SEED::, STING::) and Revit may refuse ':' in element names | `Core/Drawing/ScopeBoxNames.cs` | Run Self-Test section k on a model with a scope box; if refused, move to a legal separator with legacy recognition (as DTW-237 did for managed templates) |
 
 ## Tag family library — missing families (2026-09-30)
 
@@ -2601,6 +2602,10 @@ changed.
   lasting fix is to repoint the label rows at the `_TXT` display mirrors in the library
   itself (universal master first, then Propagate Universal), per
   `docs/UNIVERSAL_TAG_CONFLICT_RESOLUTION_RUNBOOK.md`.
+- **TAGLIB-3 — run the tag-library tests in Revit.** Loading, updating (tag styles kept),
+  Repair Lib, Promote Library's record and retire step, the shared-drift report and the
+  downgrade warning (#1006–#1015) are unit-tested on their file logic only. Section L of
+  `docs/TAG_TEST_PROTOCOL.md` (L1–L7) is the method; record results here.
 - **TAGLIB-2 — ten BOOL parameters have no Text mirror** (`ASS_TERM_CAPPED_BOOL`,
   `BLE_CASEWORK_ACCESSIBLE_BOOL`, `BLE_PARK_ACCESSIBLE_BOOL`, `BLE_PARK_EV_CHARGING_BOOL`,
   `BLE_SIGN_ILLUMINATED_BOOL`, `RGL_NEMA_APPROVAL_REQ_BOOL`, `RGL_NWSC_APPROVAL_BOOL`,

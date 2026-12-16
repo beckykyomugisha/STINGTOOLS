@@ -34,6 +34,36 @@ Review of the electrical module (everything since PR #976 / #977, branch `claude
 - Found on the live KUT build: Batch Tag on `Kampala Uganda - Interior_v26_detached.rvt`, a model Load Shared Parameters had never run on, spent 99 s and reported *Tagged 0 of 3,121*, a NOT WRITTEN block per category and token, and 100 "malformed tag '-------'" warnings. The cause was one line at the bottom of the report.
 - `BatchTagCommand.ProbeTokenBindings` checks one element per category for every token parameter, before the mode picker. `Core/TokenBindingPreflight` decides: no category can hold a tag → refused in one dialog ("run Load Shared Parameters on THIS model"); some categories cannot → named, largest first, in the picker status line and the log; nothing probed → the run is not blocked on the pre-flight's own lack of information.
 - Tests: `TokenBindingPreflightTests` (6). The wiring test fails against the previous `BatchTagCommand.cs` and passes with the change. Build 0/0. **Not run in Revit** — check: open a model without STING parameters and run Batch Tag; expect the refusal dialog within a second.
+#### Completed (Drawing production round 11: what the first in-Revit Self-Test found, 2026-10-02)
+
+The first real Drawing Self-Test run (Revit 2025, `011026_detached`, 6 pass / 40 fail) was
+reviewed line by line. Most fails were a model that had never run Load Shared Parameters; the
+rest were real defects, fixed on `fix/dt-r11` (DTW-229..238; worklog has the detail):
+
+- **Illegal Revit names.** Revit refuses `\ : { } [ ] | ; < > ? ` ~` in element names. 263 of
+  the 287 corporate AEC filters, the managed view templates (`STING:{pack}:{ViewType}`), the
+  production schedules (`… 1:100`), the legacy template filters (`STING - Disc: …`) and the
+  Excel drafting-view names all used them, so none of those could be created. One Revit-free rule,
+  `Core/Drawing/RevitNameRules` (Sanitize / Candidates / Matches / LookupComparer), now names and
+  finds them; managed templates are `STING MANAGED - {pack} - {ViewType}` via
+  `Core/Drawing/ManagedTemplateNames`, with the old form still recognised.
+- **Extensible Storage units.** Six schemas declared double fields without `SetSpec`, so
+  `Schema.Finish()` threw and nothing behind them was ever stored (crop record, compliance
+  baseline, cost-rate override v1/v2, Fohlio snapshot v2, PBR state). Fixed in place via
+  `Core/Storage/StingEsUnits`; a source-scanning test fails on any new one.
+- **Null template id.** `ManagedTemplateSyncer.EnsureTemplate` passed a cache-miss null to
+  `GetElement`; `IsUsable` now guards it. Detail Level and Scale are left to a view template that
+  controls them.
+- **Match lines (DTW-56).** `Lines` does not allow bound parameters, so the keys moved to
+  Extensible Storage (`StingMatchLineSchema`, `MatchLineKeys`); the parameters stay as a read
+  fallback. Self-Test now round-trips the keys instead of failing on the binding.
+- **Sheet numbers.** A known token with no value prints `XX` instead of staying in braces; the
+  project code falls back to `PRJ_ORG_PROJECT_CODE_TXT`.
+- **Schedule slots.** Placement reads the schedule back and corrects the 2 mm offset.
+- **Self-Test section k** probes, in Revit, which names are refused — including the Scope Box
+  Planner's `::` names (DTW-239, open).
+
+Plugin build 0 / 0; StingTools.Tags.Tests and the quick CI gates pass. Not yet re-run in Revit.
 
 #### Completed (TAGFAM-9 measured in Revit 2025: 163 → 36 parameters per door tag, 2026-10-01)
 
@@ -540,6 +570,33 @@ DRAW-9 stays open in the ROADMAP until it is.
   declares parameters that exist). Two of those fail against the previous config and pass now.
   `DrawingTypeTagFamilyGateTests.CreatorFamilyNames` includes declared families as the runtime does.
   Plugin build 0 errors / 0 warnings. **Not yet run in Revit.**
+#### Completed (90-day trial and portable licences, 2026-09-30)
+
+Installing STING on a second PC no longer starts at a locked screen.
+
+- **Built-in 90-day trial.** With no valid licence, `LicenseGate` falls back to
+  `TrialPolicy` (Revit-free, tested). The trial starts on the first launch that needs it,
+  so a licensed machine never starts one. `TrialStore` keeps the stamp in two places,
+  `ProgramData\Planscape\StingTools\trial.dat` and `HKCU\Software\Planscape\StingTools`, and
+  reads the earliest start of the two. A hand-edited stamp fails its seal and ends the trial;
+  a clock set backwards does not add days. Deleting both copies restarts it — the trial is a
+  convenience, not a lock. The full plugin loads during the trial, with the Activate button
+  kept on the ribbon to show days left and take a licence.
+- **Portable licences.** A signed licence with `machineCode` `"*"`
+  (`LicensePayload.AnyMachine`) is valid on any PC until it expires. Issue one with
+  `StingLicenseIssuer issue --any-machine --name "…"`. It is still RSA-signed, so it cannot
+  be forged or extended; the expiry is the control.
+- **90 days by default.** The issuer's `--days` now defaults to 90 (was 365) and rejects a
+  non-numeric or out-of-range value instead of crashing.
+- **Installer.** `deploy/install.ps1` copies a `*.lic` found beside it (or `-Licence <path>`)
+  to where `LicenseGate` reads it, so a portable licence in the zip activates each PC.
+- The startup log now records the Stable machine code (what the dialog shows), not Current.
+
+Not changed: licences issued from planscape.build (`functions/api/license/issue.ts`) are
+still machine-bound, 365 days for paid plans. Tests: 26 pass in `StingTools.Licensing.Tests`
+(13 new — portable accept/expire/forgery, trial day 89/90, clock rollback, edited and
+copied stamps). Plugin and issuer build 0/0. The trial and portable paths have not yet been
+run inside Revit.
 
 #### Completed (TAGACC-16 / 17, 2026-09-29)
 
@@ -26962,3 +27019,29 @@ Gate OK (100 assertions); overlay `--check` current; 37 KUT tests pass. Not run 
   Playbook called it "the authoritative source" although the issued Document Control Standard
   (`RP-Z-0003`) states that it supersedes it. Its header and both Managing Playbook references now
   point at the Document Control Standard. In the project folder its June `.docx` was retired.
+#### Completed (Tag Family Audit counts, branch `fix/tagfam-audit-counts`)
+
+- **The audit no longer says loaded families are missing.** It printed "210 .rfa files exist on disk
+  but only 121 loaded", comparing the file count of one folder with the number of *categories*
+  covered. A project that held the whole library still read as ~90 short. It now compares the
+  library with the project family by family, across every root Load Tag Families reads (backups
+  skipped, legacy names folded into their canonical name), reports "Library families in this
+  project: N of M" and names any that are not loaded.
+- **The paragraph BOOL warning follows the declared type.** It called Yes/No storage of
+  `TAG_PARA_STATE_*_BOOL` "legacy" and told users to re-bind, while `MR_PARAMETERS.txt` declares all
+  ten YESNO, so it fired on every correctly bound project. Storage is now judged against the type
+  the file declares; a mismatch or a type holding both storages is still flagged.
+- Revit-free logic in `Tags/TagFamilyAuditCounts.cs`; 13 tests in `TagFamilyAuditCountsTests`,
+  including a check that all ten shipped paragraph BOOLs share one declared type (the audit judges
+  them by the first). The legacy-name test was confirmed to fail with the alias folding removed.
+
+Build 0/0; Tags.Tests 5,639; `run_ci_gates.py --quick` 36/36.
+
+#### Smoke test for the tag library (2026-09-29)
+
+- `docs/TAG_TEST_PROTOCOL.md` gains section L (L1–L7): first load, the already-present
+  prompt, an update that must keep project tag styles, Repair Lib on the committed library,
+  Promote Library's record and retire step with a read-only check that authoring stays
+  local, the shared-drift report, and the downgrade warning. Each names the button, where
+  it is, and the numbers to record. Results table rows and ROADMAP TAGLIB-3 added.
+- The tester guide (Markdown and Word) lists section L.
