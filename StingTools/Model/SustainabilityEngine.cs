@@ -156,11 +156,9 @@ namespace StingTools.Model
 
         private static void AssessManagement(Document doc, BREEAMResult result)
         {
-            // Man 01: Project brief and design — check if BEP exists
-            // The project's own BEP. The plugin data folder's project_bep.json is a shipped
-            // sample, so reading it awarded these credits on every project.
-            string projectBep = global::StingTools.BIMManager.BIMManagerEngine.GetBIMManagerFilePath(doc, "project_bep.json");
-            bool hasBep = !string.IsNullOrEmpty(projectBep) && System.IO.File.Exists(projectBep);
+            // Man 01: Project brief and design — check if THIS project's BEP exists (the
+            // shipped Data/project_bep.json is a corporate sample present in every install).
+            bool hasBep = System.IO.File.Exists(StingTools.Core.CoordStores.Bep(doc) ?? "");
             result.Credits.Add(new BREEAMCredit
             {
                 Category = "Management", CreditId = "Man 01", Title = "Project brief and design",

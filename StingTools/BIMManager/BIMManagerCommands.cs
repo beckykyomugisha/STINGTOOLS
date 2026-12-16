@@ -708,6 +708,7 @@ namespace StingTools.BIMManager
                 case "documents.json":          return CoordStores.Register(doc) ?? LegacyBimManagerPath(doc, fileName);
                 case "transmittals.json":       return CoordStores.Transmittals(doc) ?? LegacyBimManagerPath(doc, fileName);
                 case "revisions.json":          return CoordStores.Revisions(doc) ?? LegacyBimManagerPath(doc, fileName);
+                case "project_bep.json":        return CoordStores.Bep(doc) ?? LegacyBimManagerPath(doc, fileName); // same file CoordStores.Bep readers use
             }
             string dir = GetBIMManagerDir(doc);
             return string.IsNullOrEmpty(dir) ? null : Path.Combine(dir, fileName);
@@ -2634,7 +2635,7 @@ namespace StingTools.BIMManager
             // category map only fills the fallback for as-yet-uncosted types.
             // UGX matches the UGX-named parameter (the old reader mislabelled a
             // USD column as the UGX replacement cost).
-            var costRateByCategory = StingTools.BOQ.BOQCostManager.LoadCsvRates();
+            var costRateByCategory = StingTools.BOQ.BOQCostManager.LoadCsvRates(doc);
             StingLog.Info($"IG-01: ReplacementCost fallback from {costRateByCategory.Count} canonical cost rates");
 
             var types = new List<Dictionary<string, string>>();
@@ -3993,10 +3994,9 @@ namespace StingTools.BIMManager
                 StingLog.Warn($"BEP XLSX export failed: {ex.Message}");
             }
 
-            // The allowed codes for BEP validation are in bepPath's "allowed_codes", which
-            // Validate BEP reads. They are NOT copied into the plugin data folder any more:
-            // that folder is shared by every project on the machine, and the copy overwrote
-            // the shipped sample with whichever project last ran this wizard.
+            // BEP validation reads bepPath above (allowed_codes nested). Nothing is written to
+            // the install's data folder: it is shared by every project, so a per-project copy
+            // there overwrote the corporate sample and leaked one project's codes into the next.
 
             // Auto-register exports in CDE document register
             if (!string.IsNullOrEmpty(xlsxPath))

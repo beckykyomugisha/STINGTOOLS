@@ -131,13 +131,15 @@ namespace StingTools.Commands.Electrical.FaultCurrent
             if (node.HierarchyLevel > 0)
             {
                 string material = string.IsNullOrEmpty(info.Material) ? "Cu" : info.Material;
+                if (string.IsNullOrEmpty(info.Material) && csa > 0)
+                    notes.Add("feeder conductor material not recorded — copper assumed");
                 lengthM = info.FeederLengthM;
                 rPerM = csa > 0 && wireTables != null ? wireTables.GetMohmPerMetre(csa, material) : 0;
                 if (csa <= 0)
                     notes.Add("feeder CSA unknown — cable impedance ignored, fault level taken as upstream " +
                               "(conservative for breaking capacity only)");
                 else if (rPerM <= 0)
-                    notes.Add($"no resistance data for {csa:0.#} mm² — cable impedance ignored");
+                    notes.Add($"no resistance data for {csa:0.#} mm² {material} — cable impedance ignored");
                 if (lengthM <= 0)
                     notes.Add("feeder length unknown — cable impedance ignored, fault level taken as upstream " +
                               "(conservative for breaking capacity only)");
@@ -212,7 +214,9 @@ namespace StingTools.Commands.Electrical.FaultCurrent
         public double FeederCsaMm2         { get; set; }
         public double FeederLengthM        { get; set; }
         public string LengthSource         { get; set; }
-        public string Material             { get; set; } = "Cu";
+        /// <summary>"Cu" / "Al" / "CCA" recorded on the feeder; null = not recorded (copper is
+        /// assumed and the result notes say so).</summary>
+        public string Material             { get; set; }
     }
 
     public class FaultPropagationResult
