@@ -40,11 +40,12 @@ namespace StingTools.Core.Drawing
         public static readonly IReadOnlyList<Entry> All = new List<Entry>
         {
             new Entry(MainGroup, "Inspect", "DrawingTypes_Inspect"),
+            new Entry(MainGroup, "Self-Test", "DrawingTypes_SelfTest"),
             new Entry(MainGroup, "Type Marks (preview)", "TypeMark_Preview"),
             new Entry(MainGroup, "Type Marks (assign)", "TypeMark_Assign"),
             new Entry(MainGroup, "Type Schedules", "TypeSchedule_Create"),
             new Entry(MainGroup, "Reload JSON", "DrawingTypes_Reload"),
-            new Entry(MainGroup, "Pres Setup", "DrawingTypes_PresentationSetup"),
+            new Entry(MainGroup, "Presentation Setup","DrawingTypes_PresentationSetup"),
             new Entry(MainGroup, "Group Browser", "DrawingTypes_GroupBrowser"),
             new Entry(MainGroup, "Audit Style Refs", "DrawingTypes_AuditStyleRefs"),
             new Entry(MainGroup, "Sync Styles", "DrawingTypes_SyncStyles"),
@@ -68,13 +69,12 @@ namespace StingTools.Core.Drawing
             new Entry("Scope boxes", "Colour Boxes", "ScopeBox_Colour"),
             new Entry("Scope boxes", "Clear Box Colours", "ScopeBox_ClearColour"),
             new Entry("Scope boxes", "Produce From Areas", "ScopeBox_ProduceAreas"),
-            new Entry("Scope boxes", "Generate From Scope Boxes", "DrawingTypes_FromScopeBoxes"),
 
             new Entry("Production", "Produce Per Level", "DrawingTypes_ProducePerLevel"),
             new Entry("Production", "Produce Sections", "DrawingTypes_ProduceSections"),
             new Entry("Production", "Exterior Elevations", "DrawingTypes_ProduceExteriorElevations"),
             new Entry("Production", "Interior Elevations", "DrawingTypes_ProduceInteriorElevations"),
-            new Entry("Production", "From Scope Boxes (Produce)", "DrawingTypes_ProduceFromScopeBoxes"),
+            new Entry("Production", "Produce From Scope Boxes","DrawingTypes_ProduceFromScopeBoxes"),
             new Entry("Production", "Regenerate Templates", "DrawingTypes_RegenerateTemplates"),
             new Entry("Production", "→ Managed Mode", "DrawingTypes_ConvertToManaged"),
             new Entry("Production", "Detach Managed", "DrawingTypes_DetachManaged"),

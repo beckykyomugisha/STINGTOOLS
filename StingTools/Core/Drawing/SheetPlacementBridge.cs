@@ -40,6 +40,24 @@ namespace StingTools.Core.Drawing
 
     internal static class SheetPlacementBridge
     {
+        /// <summary>
+        /// DTW-75: record that STING placed this viewport / schedule instance, in
+        /// Extensible Storage (StingProvenanceSchema; read back with
+        /// StingProvenanceSchema.IsAutoCreated). Viewports and schedule sheet
+        /// instances take no bound shared parameters, so the old
+        /// STING_AUTO_PLACED_BOOL write never landed. A failure is reported once
+        /// in the placement result.
+        /// </summary>
+        internal static bool MarkAutoPlaced(Element placed, PlacementResult pr = null)
+        {
+            if (placed == null) return false;
+            if (StingTools.Core.Storage.StingProvenanceSchema.Stamp(placed, "SheetPlacement", placed.Category?.Name ?? ""))
+                return true;
+            const string msg = "Could not mark placed viewports as STING-placed (Extensible Storage write failed; see the log).";
+            if (pr?.Warnings != null && !pr.Warnings.Contains(msg)) pr.Warnings.Add(msg);
+            return false;
+        }
+
         private const double MarginMm = 25.0;
         private const double MmPerFt = 304.8;
         private static double MmToFt(double mm) => mm / MmPerFt;
@@ -164,18 +182,20 @@ namespace StingTools.Core.Drawing
 
         // ── P12.A — fit-to-slot scaling ─────────────────────────────────────
 
-        private static readonly int[] StandardScales =
-            { 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 1250, 2000, 2500, 5000, 10000 };
-
-        /// <summary>P12.A — set the view's scale so its paper footprint fits
-        /// inside the slot rect. Computes the required scale from the view's
-        /// crop-region outline (paper feet at its current scale) versus the
-        /// slot's paper width/height, rounds UP to the next standard scale, and
-        /// treats <see cref="SlotPlacement.ScaleHint"/> as a floor/override
-        /// (used when it also fits). Only applied to cropped graphical views;
-        /// schedules / legends / 3D and uncropped views are left untouched.
-        /// Never throws.</summary>
-        internal static void ApplyFitScale(Document doc, View v, SlotPlacement sp)
+        /// <summary>P12.A — make the view's paper footprint fit inside the slot
+        /// rect. Computes the required scale from the view's extent versus the
+        /// slot's paper width/height and rounds UP to the next standard scale.
+        ///
+        /// DTW-150: fitting only ever COARSENS. The baseline is
+        /// <paramref name="typeScale"/> (the drawing type's scale; 0 = use the
+        /// view's current scale), and the view moves off it only when it does
+        /// not fit — a small plan on a 1:100 type stays 1:100 instead of
+        /// becoming 1:50 or 1:20. <see cref="SlotPlacement.ScaleHint"/> stays a
+        /// floor. A coarsening is reported in <paramref name="warnings"/>.
+        ///
+        /// Only applied to cropped graphical views; schedules / legends / 3D and
+        /// uncropped views are left untouched. Never throws.</summary>
+        internal static void ApplyFitScale(Document doc, View v, SlotPlacement sp, int typeScale = 0, List<string> warnings = null)
         {
             if (v == null || sp == null || !sp.HasSize) return;
             if (!IsScalableView(v)) return;
@@ -253,11 +273,37 @@ namespace StingTools.Core.Drawing
                     fit = Math.Max(curW * curScale / sp.WidthFt,
                                    curH * curScale / sp.HeightFt);
                 }
-                int fitScale = RoundUpToStandardScale(fit);
-                int target = sp.ScaleHint.HasValue ? Math.Max(fitScale, sp.ScaleHint.Value) : fitScale;
+                // DTW-157 — the crop is not the viewport: grid/level heads, the
+                // annotation crop and the title extend past it. Grow the measured
+                // extent by the data-driven margin before choosing a scale.
+                double margin = SlotFitScale.DefaultAnnotationMarginFactor;
+                try
+                {
+                    var rules = StingTools.Commands.Drawing.ViewportPlacementRules.Load();
+                    if (rules != null) margin = rules.AnnotationMarginFactor;
+                }
+                catch (Exception exR) { StingTools.Core.StingLog.Warn($"ApplyFitScale margin: {exR.Message}"); }
+                fit *= SlotFitScale.ClampMarginFactor(margin);
+
+                int target = SlotFitScale.Decide(fit, typeScale, v.Scale, sp.ScaleHint, out bool coarsened);
+                if (coarsened)
+                {
+                    int baseline = typeScale > 0 ? typeScale : v.Scale;
+                    warnings?.Add($"View '{v.Name}' does not fit slot '{sp.Slot?.Label}' at 1:{baseline} — coarsened to 1:{target}.");
+                }
                 if (target > 0 && target != v.Scale)
                 {
-                    try { v.Scale = target; } catch { /* view type rejects scale */ }
+                    // DTW-157 — a view template that controls View Scale makes this
+                    // throw. It used to be swallowed, so the view kept a scale that
+                    // does not fit and nothing said so.
+                    try { v.Scale = target; }
+                    catch (Exception exS)
+                    {
+                        var msg = $"View '{v.Name}': could not set scale 1:{target} for slot '{sp.Slot?.Label}' " +
+                                  $"(stays 1:{v.Scale}; a view template may control View Scale) — {exS.Message}";
+                        StingTools.Core.StingLog.Warn("SheetPlacementBridge.ApplyFitScale: " + msg);
+                        warnings?.Add(msg);
+                    }
                 }
             }
             catch (Exception ex)
@@ -301,14 +347,7 @@ namespace StingTools.Core.Drawing
             }
         }
 
-        private static int RoundUpToStandardScale(double v)
-        {
-            if (v <= 1) return 1;
-            foreach (var s in StandardScales) if (s >= v - 1e-9) return s;
-            return (int)(Math.Ceiling(v / 1000.0) * 1000);
-        }
-
-        private static XYZ GetTitleBlockOrigin(Element titleBlock)
+        internal static XYZ GetTitleBlockOrigin(Element titleBlock)
         {
             try
             {
@@ -320,43 +359,137 @@ namespace StingTools.Core.Drawing
         }
 
         // P12.B — memoised per-family drawable rect from STING_TITLE_BLOCKS.json
-        // (extends-resolved). Corporate baseline is read-only at runtime so a
-        // one-time cache is safe.
+        // (extends-resolved). DTW-161: keyed on the file's path and last-write
+        // time, like ViewportPlacementRules.Load, so an edit to the JSON is
+        // picked up without restarting Revit. It used to be cached for the session.
         private static Dictionary<string, StingTools.Core.Drawing.DrawableRect> _drawableCache;
+        private static string _drawableCachePath;
+        private static DateTime _drawableCacheWriteUtc;
         private static readonly object _drawableLock = new object();
 
         private static StingTools.Core.Drawing.DrawableRect ResolveDrawableForFamily(string familyName)
         {
             if (string.IsNullOrEmpty(familyName)) return null;
-            var cache = _drawableCache;
-            if (cache == null)
+
+            string path = null;
+            DateTime written = DateTime.MinValue;
+            try
             {
-                lock (_drawableLock)
+                path = StingToolsApp.FindDataFile("STING_TITLE_BLOCKS.json");
+                if (!string.IsNullOrEmpty(path) && System.IO.File.Exists(path))
+                    written = System.IO.File.GetLastWriteTimeUtc(path);
+            }
+            catch (Exception ex) { StingTools.Core.StingLog.Warn($"SheetPlacementBridge.ResolveDrawableForFamily stamp: {ex.Message}"); }
+
+            Dictionary<string, StingTools.Core.Drawing.DrawableRect> cache;
+            lock (_drawableLock)
+            {
+                cache = _drawableCache;
+                bool current = cache != null && written == _drawableCacheWriteUtc
+                    && string.Equals(path, _drawableCachePath, StringComparison.OrdinalIgnoreCase);
+                if (!current)
                 {
-                    cache = _drawableCache;
-                    if (cache == null)
+                    cache = new Dictionary<string, StingTools.Core.Drawing.DrawableRect>(StringComparer.OrdinalIgnoreCase);
+                    StingTools.Core.Drawing.TitleBlockLibrary lib = null;
+                    try
                     {
-                        cache = new Dictionary<string, StingTools.Core.Drawing.DrawableRect>(StringComparer.OrdinalIgnoreCase);
-                        try
-                        {
-                            var lib = StingTools.Core.Drawing.TitleBlockSpecRegistry.Load();
-                            if (lib?.Families != null)
-                                foreach (var f in lib.Families)
-                                {
-                                    if (f.Abstract || string.IsNullOrEmpty(f.Id)) continue;
-                                    var resolved = StingTools.Core.Drawing.TitleBlockSpecRegistry.Resolve(lib, f);
-                                    if (resolved?.Drawable != null) cache[f.Id] = resolved.Drawable;
-                                }
-                        }
-                        catch (Exception ex)
-                        {
-                            StingTools.Core.StingLog.Warn($"SheetPlacementBridge.ResolveDrawableForFamily: {ex.Message}");
-                        }
-                        _drawableCache = cache;
+                        lib = StingTools.Core.Drawing.TitleBlockSpecRegistry.Load();
+                        if (lib?.Families != null)
+                            foreach (var f in lib.Families)
+                            {
+                                if (f.Abstract || string.IsNullOrEmpty(f.Id)) continue;
+                                var resolved = StingTools.Core.Drawing.TitleBlockSpecRegistry.Resolve(lib, f);
+                                if (resolved?.Drawable != null) cache[f.Id] = resolved.Drawable;
+                            }
                     }
+                    catch (Exception ex)
+                    {
+                        // DTW-104: a failed load is not a read. Answer this call from what was
+                        // read so far, but do not cache it, so the next call tries again.
+                        StingTools.Core.StingLog.Warn($"SheetPlacementBridge.ResolveDrawableForFamily: {ex.Message} — not cached; will retry.");
+                        return cache.TryGetValue(familyName, out var partial) ? partial : null;
+                    }
+                    // Load() reports its own failure and returns null; that is not a
+                    // read either, so it is not cached.
+                    if (lib == null)
+                        return null;
+                    _drawableCache = cache;
+                    _drawableCachePath = path;
+                    _drawableCacheWriteUtc = written;
                 }
             }
             return cache.TryGetValue(familyName, out var d) ? d : null;
+        }
+
+        /// <summary>
+        /// DTW-157 — after placement, compare the viewport's box (which includes
+        /// annotation and title, unlike the crop the fit measured) with its slot
+        /// and report an overrun. Silent when the outline is not available yet.
+        /// </summary>
+        internal static void ReportViewportOverflow(Viewport vp, SlotPlacement sp, List<string> warnings)
+        {
+            if (vp == null || sp?.Center == null || !sp.HasSize || warnings == null) return;
+            try
+            {
+                var box = vp.GetBoxOutline();
+                if (box == null) return;
+                double w = box.MaximumPoint.X - box.MinimumPoint.X, h = box.MaximumPoint.Y - box.MinimumPoint.Y;
+                if (w < 1e-9 || h < 1e-9) return;
+                if (SlotFitScale.Overflows(box.MinimumPoint.X, box.MinimumPoint.Y, box.MaximumPoint.X, box.MaximumPoint.Y,
+                        sp.Center.X, sp.Center.Y, sp.WidthFt, sp.HeightFt, MmToFt(1.0)))
+                {
+                    string name = (vp.Document?.GetElement(vp.ViewId) as View)?.Name ?? vp.ViewId.ToString();
+                    warnings.Add($"Viewport '{name}' ({w * MmPerFt:0} x {h * MmPerFt:0} mm with annotation) runs past slot " +
+                                 $"'{sp.Slot?.Label}' ({sp.WidthFt * MmPerFt:0} x {sp.HeightFt * MmPerFt:0} mm).");
+                }
+            }
+            catch (Exception ex)
+            {
+                StingTools.Core.StingLog.Warn($"SheetPlacementBridge.ReportViewportOverflow: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// DTW-151 — place a schedule into a slot. A ScheduleSheetInstance's
+        /// point is its TOP-LEFT corner (TitleBlockFactory.PlaceRevisionSchedules
+        /// relies on the same), not its centre: passing the slot centre hung the
+        /// schedule off the slot's right and bottom edges. With a sized slot the
+        /// schedule goes to the slot's top-left; without one, to
+        /// <paramref name="fallback"/> as before. Afterwards the placed schedule
+        /// is measured and a schedule wider or taller than its slot is reported.
+        /// Throws what ScheduleSheetInstance.Create throws.
+        /// </summary>
+        internal static ScheduleSheetInstance PlaceScheduleInSlot(Document doc, ElementId sheetId,
+            ViewSchedule schedule, SlotPlacement sp, XYZ fallback, List<string> warnings)
+        {
+            XYZ pt = fallback ?? XYZ.Zero;
+            if (sp?.Center != null && sp.HasSize)
+                pt = new XYZ(sp.Center.X - sp.WidthFt / 2.0, sp.Center.Y + sp.HeightFt / 2.0, 0);
+
+            var ssi = ScheduleSheetInstance.Create(doc, sheetId, schedule.Id, pt);
+            if (ssi == null || sp == null || !sp.HasSize) return ssi;
+
+            try
+            {
+                // A new instance has no extent until the document regenerates.
+                doc.Regenerate();
+                var sheet = doc.GetElement(sheetId) as View;
+                var bb = ssi.get_BoundingBox(sheet);
+                if (bb != null)
+                {
+                    double w = bb.Max.X - bb.Min.X, h = bb.Max.Y - bb.Min.Y;
+                    double tolFt = MmToFt(1.0);
+                    if (w > sp.WidthFt + tolFt || h > sp.HeightFt + tolFt)
+                        warnings?.Add(
+                            $"Schedule '{schedule.Name}' is {w * MmPerFt:0} x {h * MmPerFt:0} mm, larger than slot " +
+                            $"'{sp.Slot?.Label}' ({sp.WidthFt * MmPerFt:0} x {sp.HeightFt * MmPerFt:0} mm) — it runs past the slot.");
+                }
+            }
+            catch (Exception ex)
+            {
+                StingTools.Core.StingLog.Warn($"SheetPlacementBridge.PlaceScheduleInSlot: could not measure '{schedule.Name}': {ex.Message}");
+            }
+            return ssi;
         }
 
         internal static PlacementResult PlaceAccordingToSlots(Document doc, ViewSheet sheet, DrawingType dt, List<ElementId> viewIds, ProduceResult result)
@@ -413,7 +546,7 @@ namespace StingTools.Core.Drawing
                         // per-slot Scale override pins it. Runs after the slot
                         // overrides so an explicit pin always wins.
                         if (sp != null && slot.Scale == null)
-                            ApplyFitScale(doc, v, sp);
+                            ApplyFitScale(doc, v, sp, dt.Scale, pr.Warnings);
                     }
 
                     // SLOT-3: warn when view type doesn't match slot expectation
@@ -430,17 +563,15 @@ namespace StingTools.Core.Drawing
                     {
                         try
                         {
-                            var ssi = ScheduleSheetInstance.Create(doc, sheet.Id, scheduleView.Id, pt);
+                            var ssi = PlaceScheduleInSlot(doc, sheet.Id, scheduleView, sp, pt, pr.Warnings); // DTW-151
                             if (ssi != null)
                             {
                                 pr.ViewportIds.Add(ssi.Id);
-                                // H-4 — was a silent catch. STING_AUTO_PLACED_BOOL is how a later run
-                                // tells its own viewports from hand-placed ones; if the write
-                                // never lands, re-running re-places on top of itself. SetInt
-                                // RETURNS false when unbound and throws nothing.
-                                StingTools.Core.SafeWrite.Set(ssi, ParamRegistry.STING_AUTO_PLACED_BOOL,
-                                    () => StingTools.Core.ParameterHelpers.SetInt(ssi, ParamRegistry.STING_AUTO_PLACED_BOOL, 1, overwrite: true),
-                                    "SheetPlacementBridge.ScheduleInstance", pr?.Warnings);
+                                // DTW-75: the "placed by STING" mark is Extensible Storage, not
+                                // STING_AUTO_PLACED_BOOL. A schedule instance (and a viewport)
+                                // is not a category a shared parameter can be bound to, so the
+                                // parameter write returned false on every placement.
+                                MarkAutoPlaced(ssi, pr);
                             }
                         }
                         catch (Exception ex)
@@ -455,10 +586,8 @@ namespace StingTools.Core.Drawing
                     if (vp != null)
                     {
                         pr.ViewportIds.Add(vp.Id);
-                        // H-4 — the viewport branch of the same stamp; same defect.
-                        StingTools.Core.SafeWrite.Set(vp, ParamRegistry.STING_AUTO_PLACED_BOOL,
-                            () => StingTools.Core.ParameterHelpers.SetInt(vp, ParamRegistry.STING_AUTO_PLACED_BOOL, 1, overwrite: true),
-                            "SheetPlacementBridge.Viewport", pr?.Warnings);
+                        // DTW-75: the viewport branch of the same mark.
+                        MarkAutoPlaced(vp, pr);
 
                         // SLOT-1: apply per-slot viewport type if declared
                         if (!string.IsNullOrWhiteSpace(slot?.ViewportType))
@@ -474,6 +603,7 @@ namespace StingTools.Core.Drawing
                                 StingTools.Core.StingLog.Warn($"SheetPlacementBridge: viewport type '{slot.ViewportType}' not found in document — slot '{slot?.Label}' uses default.");
                             }
                         }
+                        ReportViewportOverflow(vp, sp, pr.Warnings); // DTW-157
                     }
                 }
                 catch (Exception ex) { pr.Warnings.Add($"PlaceAccordingToSlots[{i}]: {ex.Message}"); }
@@ -593,52 +723,20 @@ namespace StingTools.Core.Drawing
         private static ElementId FindViewportTypeId(Document doc, string typeName)
             => ViewportTypeResolver.Resolve(doc, typeName, createIfMissing: true);
 
-        // SLOT-3 helper — returns true when the view's ViewType is compatible
-        // with the slot's declared ViewType string. Unknown slot types pass
-        // through as compatible (returns true) to avoid false positives.
+        // SLOT-3 helper. The mapping from STING slot terms to Revit view types
+        // lives in the Revit-free SlotViewTypeCompatibility so the producer
+        // (DTW-63) and this bridge share one copy and it can be unit-tested.
         /// <summary>
-        /// The slot viewType terms <see cref="IsViewTypeCompatible"/> actually
-        /// discriminates on. Anything else reaches the permissive default arm
-        /// and matches every view, which is how "Drafting" and "Coordination"
-        /// went unnoticed. DrawingTypeValidator (DT-137-SLOTVT) and
-        /// DrawingSlotVocabularyTests read this list so there is one copy.
+        /// The slot viewType terms the compatibility predicate discriminates on;
+        /// see <see cref="SlotViewTypeCompatibility.KnownSlotViewTypes"/>.
         /// </summary>
-        public static readonly string[] KnownSlotViewTypes =
-        {
-            "Plan", "RCP", "Section", "Elevation", "Detail", "3D",
-            "Schedule", "Legend", "ISO", "Schematic", "Drafting", "Coordination",
-        };
+        public static readonly string[] KnownSlotViewTypes = SlotViewTypeCompatibility.KnownSlotViewTypes;
 
         /// <summary>True when the term is one the compatibility switch discriminates on.</summary>
         public static bool IsKnownSlotViewType(string slotViewType)
-            => !string.IsNullOrWhiteSpace(slotViewType)
-            && KnownSlotViewTypes.Any(k => string.Equals(k, slotViewType.Trim(), StringComparison.OrdinalIgnoreCase));
+            => SlotViewTypeCompatibility.IsKnown(slotViewType);
 
         private static bool IsViewTypeCompatible(View view, string slotViewType)
-        {
-            if (view == null || string.IsNullOrWhiteSpace(slotViewType)) return true;
-            return slotViewType.ToUpperInvariant() switch
-            {
-                "PLAN"      => view.ViewType == ViewType.FloorPlan || view.ViewType == ViewType.AreaPlan || view.ViewType == ViewType.EngineeringPlan,
-                "RCP"       => view.ViewType == ViewType.CeilingPlan,
-                "SECTION"   => view.ViewType == ViewType.Section,
-                "ELEVATION" => view.ViewType == ViewType.Elevation,
-                "DETAIL"    => view.ViewType == ViewType.Detail,
-                "3D"        => view.ViewType == ViewType.ThreeD,
-                "SCHEDULE"  => view.ViewType == ViewType.Schedule,
-                "LEGEND"    => view.ViewType == ViewType.Legend,
-                "ISO"       => view.ViewType == ViewType.ThreeD,
-                "SCHEMATIC" => view.ViewType == ViewType.DraftingView || view.ViewType == ViewType.Elevation,
-                // DRAFTING and COORDINATION were both used by shipped profiles
-                // and neither was listed, so both fell through to the
-                // permissive default and matched ANY view. Declared now, so the
-                // slot means what it says.
-                "DRAFTING"  => view.ViewType == ViewType.DraftingView,
-                "COORDINATION" => view.ViewType == ViewType.FloorPlan
-                              || view.ViewType == ViewType.EngineeringPlan
-                              || view.ViewType == ViewType.ThreeD,
-                _           => true  // unknown slot type — allow (DT-137-SLOTVT reports it)
-            };
-        }
+            => view == null || SlotViewTypeCompatibility.IsCompatible(view.ViewType.ToString(), slotViewType);
     }
 }

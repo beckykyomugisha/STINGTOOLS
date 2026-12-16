@@ -3993,25 +3993,10 @@ namespace StingTools.BIMManager
                 StingLog.Warn($"BEP XLSX export failed: {ex.Message}");
             }
 
-            // Save allowed codes for BEP validation
-            string dataPath = StingToolsApp.DataPath ?? "";
-            if (!string.IsNullOrEmpty(dataPath))
-            {
-                try
-                {
-                    var validationBep = new JObject
-                    {
-                        ["project_name"] = wd.ProjectName,
-                        ["allowed_disc"] = bep["allowed_codes"]?["allowed_disc"],
-                        ["allowed_loc"] = bep["allowed_codes"]?["allowed_loc"],
-                        ["allowed_zone"] = bep["allowed_codes"]?["allowed_zone"],
-                        ["allowed_sys"] = bep["allowed_codes"]?["allowed_sys"]
-                    };
-                    OutputLocationHelper.WriteAllTextAtomic(Path.Combine(dataPath, "project_bep.json"),
-                        validationBep.ToString(Formatting.Indented));
-                }
-                catch (Exception ex2) { StingLog.Warn($"BEP validation file: {ex2.Message}"); }
-            }
+            // The allowed codes for BEP validation are in bepPath's "allowed_codes", which
+            // Validate BEP reads. They are NOT copied into the plugin data folder any more:
+            // that folder is shared by every project on the machine, and the copy overwrote
+            // the shipped sample with whichever project last ran this wizard.
 
             // Auto-register exports in CDE document register
             if (!string.IsNullOrEmpty(xlsxPath))
@@ -5341,6 +5326,9 @@ namespace StingTools.BIMManager
 
     #region ── Command 10: COBie Export ──
 
+    // Workflow preset (COBieExport): no wizard, no gate dialogs. Step params (defaults in
+    // COBiePresetSettings): preset, worksheets, format (xlsx | csv | both), outputDir,
+    // exportBelowGate (false), refreshContainers (true). The report goes to the step message.
     [Transaction(TransactionMode.ReadOnly)]
     [Regeneration(RegenerationOption.Manual)]
     public class COBieExportCommand : IExternalCommand
@@ -5349,15 +5337,36 @@ namespace StingTools.BIMManager
             ref string message, ElementSet elements)
         {
             var ctx = ParameterHelpers.GetContext(commandData);
-            if (ctx == null) { TaskDialog.Show("STING", "No document open."); return Result.Failed; }
+            if (ctx == null) { PresetDialog.Show("STING", "No document open.", ref message); return Result.Failed; }
             Document doc = ctx.Doc;
+
+            // Workflow preset: no wizard and no gate dialogs. Settings and gate decisions come
+            // from the step's params with the wizard's defaults (COBiePresetSettings lists them).
+            bool headless = WorkflowEngine.IsRunningPreset;
+            COBieExportSettings presetSettings = null;
+            COBiePresetSettings.Gates presetGates = null;
+            var presetNotes = new List<string>();
+            if (headless && !COBiePresetSettings.Build(doc, out presetSettings, out presetGates, out var presetErr))
+            { message = "COBie export: " + presetErr; return Result.Failed; }
 
             // Phase 55: Export readiness gate — block COBie export below compliance threshold
             try
             {
                 // Use cached ComplianceScan — no forced invalidation (avoids 2-5s full scan)
                 var compResult = ComplianceScan.Scan(doc);
-                if (compResult != null && compResult.CompliancePercent < 60)
+                if (compResult != null && compResult.CompliancePercent < 60 && headless)
+                {
+                    string gateText = $"model is {compResult.CompliancePercent:F0}% tag-compliant, below the 60% COBie gate " +
+                                      $"({compResult.Untagged} untagged, {compResult.StaleCount} stale).";
+                    if (!presetGates.ExportBelowGate)
+                    {
+                        message = $"COBie export stopped: {gateText} Run the Quick Fix Cycle, or set params.exportBelowGate = true.";
+                        return Result.Failed;
+                    }
+                    presetNotes.Add($"Exported below the compliance gate (params.exportBelowGate): {gateText}");
+                    StingLog.Warn($"COBie export (preset) proceeding below compliance gate: {compResult.CompliancePercent:F0}%");
+                }
+                else if (compResult != null && compResult.CompliancePercent < 60)
                 {
                     var gateDlg = new TaskDialog("COBie Export — Compliance Gate");
                     gateDlg.MainInstruction = $"Model is only {compResult.CompliancePercent:F0}% tag-compliant";
@@ -5383,7 +5392,12 @@ namespace StingTools.BIMManager
             try
             {
                 var (warnPass, warnReason) = GapAnalysisEngine.CheckCOBieWarningQuality(doc);
-                if (!warnPass)
+                if (!warnPass && headless)
+                {
+                    presetNotes.Add($"Data-quality warnings may affect the output: {warnReason}");
+                    StingLog.Warn($"COBie export (preset) proceeding despite warning quality gate: {warnReason}");
+                }
+                else if (!warnPass)
                 {
                     var warnGateDlg = new TaskDialog("COBie Export — Warning Quality Gate");
                     warnGateDlg.MainInstruction = "Data quality warnings may affect COBie output";
@@ -5399,7 +5413,7 @@ namespace StingTools.BIMManager
             catch (Exception wqEx) { StingLog.Warn($"COBie warning quality gate: {wqEx.Message}"); }
 
             // Launch the COBie Export Wizard for interactive configuration
-            var settings = COBieExportWizard.Show(doc);
+            var settings = headless ? presetSettings : COBieExportWizard.Show(doc);
             if (settings == null) return Result.Cancelled;
 
             // R-04: Pre-export container staleness check — discipline containers
@@ -5439,7 +5453,10 @@ namespace StingTools.BIMManager
                 staleDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink2, "Export anyway", "Some Classification/ProductCode fields may be empty");
                 staleDlg.CommonButtons = TaskDialogCommonButtons.Cancel;
 
-                var staleResult = staleDlg.Show();
+                var staleResult = !headless ? staleDlg.Show()
+                    : presetGates.RefreshContainers ? TaskDialogResult.CommandLink1 : TaskDialogResult.CommandLink2;
+                if (headless && !presetGates.RefreshContainers)
+                    presetNotes.Add($"{staleContainerCount}+ element(s) had stale discipline containers — exported as they were (params.refreshContainers = false).");
                 if (staleResult == TaskDialogResult.Cancel) return Result.Cancelled;
                 if (staleResult == TaskDialogResult.CommandLink1)
                 {
@@ -5474,6 +5491,7 @@ namespace StingTools.BIMManager
                             combTx.Commit();
                         }
                         StingLog.Info($"COBie pre-export: WriteContainers ran on {allTaggable.Count} elements, {cobieSkippedContainers} skipped (incomplete tokens)");
+                        if (headless) presetNotes.Add($"Stale discipline containers rewritten before export ({allTaggable.Count} elements, {cobieSkippedContainers} with incomplete tokens skipped).");
                         // GAP-1B: Invalidate caches after pre-export WriteContainers
                         ComplianceScan.InvalidateCache();
                         StingAutoTagger.InvalidateContext();
@@ -5481,6 +5499,7 @@ namespace StingTools.BIMManager
                     catch (Exception combEx)
                     {
                         StingLog.Warn($"COBie pre-export WriteContainers failed: {combEx.Message}");
+                        if (headless) presetNotes.Add($"Rewriting the stale discipline containers FAILED ({combEx.Message}) — exported with them as they were.");
                     }
                 }
             }
@@ -5605,7 +5624,8 @@ namespace StingTools.BIMManager
             if (staleContainerCount > 0)
                 report.AppendLine($"\n  Note: {staleContainerCount}+ elements had stale containers — recommend running Combine Parameters.");
 
-            TaskDialog.Show("STING BIM Manager — COBie", report.ToString());
+            foreach (var note in presetNotes) report.AppendLine("  Note: " + note);
+            PresetDialog.Show("STING BIM Manager — COBie", report.ToString(), ref message);
             StingLog.Info($"COBie: {cobieData.Count} worksheets, {totalRows} rows");
             return Result.Succeeded;
         }
@@ -5741,35 +5761,68 @@ namespace StingTools.BIMManager
             if (ctx == null) { TaskDialog.Show("STING", "No document open."); return Result.Failed; }
             Document doc = ctx.Doc;
 
+            // Inside a workflow preset nobody answers the pre-flight or the suitability
+            // picker: the pre-flight becomes a note in the step message (running the
+            // step is the "continue"), and params.suitability chooses the code — the
+            // project default for SHARED (Iso19650Suitability.DefaultFor) when absent.
+            bool quiet = PresetDialog.Quiet;
+            var presetNotes = new List<string>();
+
             // GAP-015: CDE status pre-flight check before transmittal
             string cdeStatus = ParameterHelpers.GetString(doc.ProjectInformation, "ASS_CDE_STATUS_TXT");
             if (string.IsNullOrEmpty(cdeStatus) || cdeStatus == "WIP")
             {
-                var warn = new TaskDialog("STING Transmittal Pre-Flight");
-                warn.MainInstruction = "CDE Status Warning";
-                warn.MainContent = $"Current CDE status is '{(string.IsNullOrEmpty(cdeStatus) ? "NOT SET" : cdeStatus)}'.\n" +
-                    "ISO 19650 requires SHARED or PUBLISHED status before transmittal.\n\n" +
-                    "Continue anyway?";
-                warn.CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No;
-                if (warn.Show() == TaskDialogResult.No) return Result.Cancelled;
+                string cdeNote = $"CDE status is '{(string.IsNullOrEmpty(cdeStatus) ? "NOT SET" : cdeStatus)}'; " +
+                                 "ISO 19650 requires SHARED or PUBLISHED before transmittal.";
+                if (quiet)
+                {
+                    StingLog.Warn("Transmittal (preset): " + cdeNote);
+                    presetNotes.Add(cdeNote);
+                }
+                else
+                {
+                    var warn = new TaskDialog("STING Transmittal Pre-Flight");
+                    warn.MainInstruction = "CDE Status Warning";
+                    warn.MainContent = $"Current CDE status is '{(string.IsNullOrEmpty(cdeStatus) ? "NOT SET" : cdeStatus)}'.\n" +
+                        "ISO 19650 requires SHARED or PUBLISHED status before transmittal.\n\n" +
+                        "Continue anyway?";
+                    warn.CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No;
+                    if (warn.Show() == TaskDialogResult.No) return Result.Cancelled;
+                }
             }
 
             // Suitability
-            var suitDlg = new TaskDialog("STING Transmittal — Suitability");
-            suitDlg.MainInstruction = "Suitability code for this transmittal:";
-            suitDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink1, "S1 — Fit for Coordination");
-            suitDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink2, "S2 — Fit for Information");
-            suitDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink3, "S3 — Fit for Review and Comment");
-            suitDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink4, "S4 — Fit for Stage Approval");
-            var suitResult = suitDlg.Show();
-            string suitability = suitResult switch
+            string suitability;
+            if (quiet)
             {
-                TaskDialogResult.CommandLink1 => "S1",
-                TaskDialogResult.CommandLink2 => "S2",
-                TaskDialogResult.CommandLink3 => "S3",
-                TaskDialogResult.CommandLink4 => "S4",
-                _ => "S3"
-            };
+                string raw = (WorkflowEngine.StepParam("suitability") ?? "").Trim().ToUpperInvariant();
+                suitability = raw.Length == 0 ? Core.Drawing.Iso19650Suitability.DefaultFor("SHARED") : raw;
+                string state = Core.Drawing.Iso19650Suitability.CdeStateFor(suitability);
+                if (state == null || state == "WIP" || !BIMManagerEngine.SuitabilityCodes.ContainsKey(suitability))
+                {
+                    message = $"Transmittal: params.suitability '{raw}' is not a suitability code a transmittal can carry "
+                            + "(S1–S7, or an A / B / CR code).";
+                    return Result.Failed;
+                }
+            }
+            else
+            {
+                var suitDlg = new TaskDialog("STING Transmittal — Suitability");
+                suitDlg.MainInstruction = "Suitability code for this transmittal:";
+                suitDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink1, "S1 — Fit for Coordination");
+                suitDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink2, "S2 — Fit for Information");
+                suitDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink3, "S3 — Fit for Review and Comment");
+                suitDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink4, "S4 — Fit for Stage Approval");
+                var suitResult = suitDlg.Show();
+                suitability = suitResult switch
+                {
+                    TaskDialogResult.CommandLink1 => "S1",
+                    TaskDialogResult.CommandLink2 => "S2",
+                    TaskDialogResult.CommandLink3 => "S3",
+                    TaskDialogResult.CommandLink4 => "S4",
+                    _ => "S3"
+                };
+            }
 
             // Auto-attach registered documents
             string docsPath = BIMManagerEngine.GetBIMManagerFilePath(doc, "document_register.json");
@@ -5881,8 +5934,21 @@ namespace StingTools.BIMManager
             try { OutputLocationHelper.WriteAllTextAtomic(txtPath, note.ToString()); }
             catch (Exception ex) { StingLog.Warn($"Transmittal text file write failed: {ex.Message}"); }
 
-            TaskDialog.Show("STING Transmittal", note.ToString());
             StingLog.Info($"Transmittal: {transmittal["transmittal_id"]}, {outgoingIds.Count} docs");
+            if (quiet)
+            {
+                // The note goes to the log; the step says what was issued. Stamping sheets
+                // needs a person to pick them, so a preset leaves the title blocks alone.
+                StingLog.Info("Transmittal (preset):\n" + note);
+                message = $"Transmittal {transmittal["transmittal_id"]}: suitability {suitability}, "
+                        + $"{outgoingIds.Count} document(s) from the register"
+                        + (transmittal["gate_pass"]?.Type == JTokenType.Boolean && !(bool)transmittal["gate_pass"]
+                            ? $", gate: {transmittal["gate_summary"]}" : "")
+                        + (presetNotes.Count > 0 ? ". " + string.Join(" ", presetNotes) : "")
+                        + ". Sheets not stamped (pick them with Create Transmittal run by hand).";
+                return Result.Succeeded;
+            }
+            TaskDialog.Show("STING Transmittal", note.ToString());
 
             // Phase 97 — spec §6.2/§7.7: offer to stamp PRJ_TB_LAST_TRANSMITTAL_* on sheets
             // in this transmittal so title-block Band 6 reflects the new submission.

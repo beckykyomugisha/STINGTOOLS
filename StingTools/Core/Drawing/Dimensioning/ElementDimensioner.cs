@@ -68,13 +68,15 @@ namespace StingTools.Core.Drawing.Dimensioning
 
             var dimType = ResolveDimType(doc, pack);
             var already = DimensionedHostIndex(doc, view, result, AnnotationProvenance.DimWallLength);
+            var stamps = new ProvenanceStampTally();
 
             foreach (var wall in walls)
             {
                 try
                 {
                     if (rule?.SkipIfTagged != false && already.Contains(wall.Id)) { result.Skipped++; continue; }
-                    if (!TryWallAxis(wall, out var start, out var end, out var dir)) continue;
+                    if (!TryWallAxis(wall, out var start, out var end, out var dir, out var axisKind))
+                    { WarnNoAxis(result, "AutoDimWallLength", wall, axisKind); continue; }
 
                     // Minimum-length gate so a plan isn't buried in 100mm
                     // dimensions for every stub and reveal.
@@ -101,11 +103,12 @@ namespace StingTools.Core.Drawing.Dimensioning
                     // origin overshoots the wall by half its length.
                     var line = DimensionStrategy.BuildWitnessLine(start, dir, WallDimOffsetMm, lengthFt);
                     if (Emit(doc, view, line, refs, dimType, result, $"wall {wall.Id}",
-                            AnnotationProvenance.DimWallLength, wall))
+                            AnnotationProvenance.DimWallLength, wall, stamps))
                         already.Add(wall.Id);
                 }
                 catch (Exception ex) { result.Warnings.Add($"AutoDimWallLength wall {wall.Id}: {ex.Message}"); }
             }
+            ReportStamps(result, stamps, "AutoDimWallLength");
         }
 
         // ─────────────────────────────────────────────────────────────────
@@ -167,6 +170,7 @@ namespace StingTools.Core.Drawing.Dimensioning
             // Exact: walls whose opening chain STING stamped. The reference test
             // below stays for chains placed before stamping existed.
             var stampedChains = StampedHosts(doc, view, AnnotationProvenance.DimOpeningChain);
+            var stamps = new ProvenanceStampTally();
 
             foreach (var kv in byHost)
             {
@@ -178,7 +182,8 @@ namespace StingTools.Core.Drawing.Dimensioning
                             || (already.Contains(wall.Id) && kv.Value.All(o => already.Contains(o.Id)))))
                     { result.Skipped++; continue; }
 
-                    if (!TryWallAxis(wall, out var start, out var end, out var dir)) continue;
+                    if (!TryWallAxis(wall, out var start, out var end, out var dir, out var axisKind))
+                    { WarnNoAxis(result, "AutoDimOpenings", wall, axisKind); continue; }
 
                     // Openings ordered along the wall so the chain reads left
                     // to right rather than in collector order.
@@ -214,7 +219,7 @@ namespace StingTools.Core.Drawing.Dimensioning
                     double lengthFt = (end - start).GetLength();
                     var line = DimensionStrategy.BuildWitnessLine(start, dir, OpeningDimOffsetMm, lengthFt);
                     if (Emit(doc, view, line, refs, dimType, result, $"openings in wall {wall.Id}",
-                            AnnotationProvenance.DimOpeningChain, wall))
+                            AnnotationProvenance.DimOpeningChain, wall, stamps))
                     {
                         already.Add(wall.Id);
                         foreach (var t in ordered) already.Add(t.Inst.Id);
@@ -222,6 +227,7 @@ namespace StingTools.Core.Drawing.Dimensioning
                 }
                 catch (Exception ex) { result.Warnings.Add($"AutoDimOpenings host {kv.Key}: {ex.Message}"); }
             }
+            ReportStamps(result, stamps, "AutoDimOpenings");
         }
 
         // ─────────────────────────────────────────────────────────────────
@@ -261,17 +267,25 @@ namespace StingTools.Core.Drawing.Dimensioning
                 return;
             }
 
-            var grids = new FilteredElementCollector(doc, view.Id)
-                .OfClass(typeof(Grid)).Cast<Grid>()
-                .Where(g => g?.Curve is Line).ToList();
+            // DTW-101: the host's grids and every loaded link's the view shows — on an MEP
+            // or structural model the grids usually live in the linked architectural model,
+            // and a host-only collector found none. Linked grids carry a link reference.
+            // Where a linked grid lies on a host grid (copy / monitor) the host one is kept:
+            // StraightGrids lists host grids first, KeepFirstOfCoincident keeps the first.
+            var allGrids = ViewLinks.StraightGrids(doc, view, result.Warnings, out _);
+            var segs = allGrids.Select((g, i) => new GridSeg(i,
+                g.Line.GetEndPoint(0).X, g.Line.GetEndPoint(0).Y,
+                g.Line.GetEndPoint(1).X, g.Line.GetEndPoint(1).Y)).ToList();
+            var grids = GridChainGeometry.KeepFirstOfCoincident(segs).Select(i => allGrids[i]).ToList();
             if (grids.Count == 0)
             {
-                result.Warnings.Add("AutoDimColumnGrid: view contains no straight grids — skipped.");
+                result.Warnings.Add("AutoDimColumnGrid: view shows no straight grids, host or linked — skipped.");
                 return;
             }
 
             var dimType = ResolveDimType(doc, pack);
             var already = DimensionedHostIndex(doc, view, result, AnnotationProvenance.DimColumnGrid);
+            var stamps = new ProvenanceStampTally();
 
             foreach (var col in columns)
             {
@@ -287,14 +301,14 @@ namespace StingTools.Core.Drawing.Dimensioning
                     // was dimensioned to the next grid over — a number that is
                     // correct and useless.
                     var ranked = grids
-                        .Select(g => (G: g, D: PerpDistanceFt(origin, (Line)g.Curve)))
+                        .Select(g => (G: g, D: PerpDistanceInViewFt(origin, g.Line, view.ViewDirection)))
                         .Where(t => t.D < MaxGridSearchFt)
                         .OrderBy(t => t.D)
                         .ToList();
                     var nearest = PickSettingOutGrid(ranked);
                     if (nearest.G == null) { result.Skipped++; continue; }
 
-                    var gridDir = ((Line)nearest.G.Curve).Direction;
+                    var gridDir = nearest.G.Line.Direction;
                     // The dimension measures ACROSS the grid: its line runs along the
                     // grid's in-plane normal, and the column reference must be the
                     // centre plane PARALLEL to the grid — the one whose normal is
@@ -312,16 +326,26 @@ namespace StingTools.Core.Drawing.Dimensioning
                     }
 
                     var refs = new ReferenceArray();
-                    refs.Append(new Reference(nearest.G));
+                    refs.Append(nearest.G.Ref);
                     refs.Append(colRef);
 
                     var line = DimensionStrategy.BuildWitnessLine(origin, across, ColumnGridOffsetMm, Math.Max(nearest.D, 1.0));
-                    if (Emit(doc, view, line, refs, dimType, result, $"column {col.Id} → grid {nearest.G.Name}",
-                            AnnotationProvenance.DimColumnGrid, col))
+                    var gridLabel = nearest.G.Linked ? $"linked grid {nearest.G.Name}" : $"grid {nearest.G.Name}";
+                    if (Emit(doc, view, line, refs, dimType, result, $"column {col.Id} → {gridLabel}",
+                            AnnotationProvenance.DimColumnGrid, col, stamps))
                         already.Add(col.Id);
                 }
                 catch (Exception ex) { result.Warnings.Add($"AutoDimColumnGrid column {col.Id}: {ex.Message}"); }
             }
+            ReportStamps(result, stamps, "AutoDimColumnGrid");
+        }
+
+        private static void ReportStamps(AnnotationResult result, ProvenanceStampTally stamps, string pass)
+        {
+            var w = stamps?.Warning(pass);
+            if (w == null) return;
+            result.Warnings.Add(w);
+            StingLog.Warn(w);
         }
 
         // ─────────────────────────────────────────────────────────────────
@@ -349,7 +373,7 @@ namespace StingTools.Core.Drawing.Dimensioning
 
         private static bool Emit(Document doc, View view, Line line, ReferenceArray refs,
             DimensionType dimType, AnnotationResult result, string label,
-            string producer = null, Element host = null)
+            string producer = null, Element host = null, ProvenanceStampTally stamps = null)
         {
             try
             {
@@ -362,7 +386,10 @@ namespace StingTools.Core.Drawing.Dimensioning
                     // Provenance: the next run finds this dimension by what it is FOR,
                     // even when Revit can no longer read its references.
                     if (producer != null && host != null)
-                        StingAnnotationProvenanceSchema.Stamp(dim, producer, AnnotationProvenance.Key(host.UniqueId));
+                    {
+                        bool ok = StingAnnotationProvenanceSchema.Stamp(dim, producer, AnnotationProvenance.Key(host.UniqueId), out var stampErr);
+                        stamps?.Record(ok, stampErr);
+                    }
                     return true;
                 }
                 result.Warnings.Add($"NewDimension returned null for {label}.");
@@ -420,18 +447,33 @@ namespace StingTools.Core.Drawing.Dimensioning
             return null;
         }
 
-        private static bool TryWallAxis(Wall wall, out XYZ start, out XYZ end, out XYZ dir)
+        /// <summary>
+        /// The wall's straight axis. False for a curved / non-linear / missing /
+        /// zero-length location, with <paramref name="kind"/> saying which. The
+        /// callers turn that into a warning naming the wall (WallAxisRules), so a
+        /// skipped wall is never silent.
+        /// </summary>
+        private static bool TryWallAxis(Wall wall, out XYZ start, out XYZ end, out XYZ dir, out WallLocationKind kind)
         {
             start = end = dir = null;
+            kind = WallLocationKind.Degenerate;
             try
             {
-                if (!(wall.Location is LocationCurve lc) || !(lc.Curve is Line ln)) return false;
+                if (!(wall.Location is LocationCurve lc) || lc.Curve == null) { kind = WallLocationKind.NoLocationCurve; return false; }
+                if (lc.Curve is Arc) { kind = WallLocationKind.Arc; return false; }
+                if (!(lc.Curve is Line ln)) { kind = WallLocationKind.OtherCurve; return false; }
                 start = ln.GetEndPoint(0); end = ln.GetEndPoint(1);
                 dir = ln.Direction;
-                return dir != null && dir.GetLength() > 1e-9;
+                if (dir == null || dir.GetLength() <= 1e-9) { kind = WallLocationKind.Degenerate; return false; }
+                kind = WallLocationKind.Line;
+                return true;
             }
-            catch (Exception ex) { StingLog.Warn($"TryWallAxis {wall?.Id}: {ex.Message}"); return false; }
+            catch (Exception ex) { StingLog.Warn($"TryWallAxis {wall?.Id}: {ex.Message}"); kind = WallLocationKind.Degenerate; return false; }
         }
+
+        private static void WarnNoAxis(AnnotationResult result, string pass, Wall wall, WallLocationKind kind)
+            => result.Warnings.Add(WallAxisRules.SkipWarning(pass, wall.Id.ToString(), kind)
+                                   ?? $"{pass}: wall {wall.Id} has no straight axis — skipped.");
 
         /// <summary>
         /// The wall's two end-cap face references — the planar faces whose
@@ -508,14 +550,14 @@ namespace StingTools.Core.Drawing.Dimensioning
         /// OTHER direction — unless it is on one of those too (a grid intersection),
         /// in which case there is nothing to set out and null is returned.
         /// </summary>
-        private static (Grid G, double D) PickSettingOutGrid(List<(Grid G, double D)> ranked)
+        private static (ViewGridLine G, double D) PickSettingOutGrid(List<(ViewGridLine G, double D)> ranked)
         {
             if (ranked == null || ranked.Count == 0) return default;
             var first = ranked[0];
             if (first.D > OnGridTolFt) return first;
-            var onDir = ((Line)first.G.Curve).Direction;
-            bool Parallel((Grid G, double D) t) =>
-                Math.Abs(((Line)t.G.Curve).Direction.CrossProduct(onDir).GetLength()) < 1e-3;
+            var onDir = first.G.Line.Direction;
+            bool Parallel((ViewGridLine G, double D) t) =>
+                Math.Abs(t.G.Line.Direction.CrossProduct(onDir).GetLength()) < 1e-3;
             var other = ranked.Where(t => !Parallel(t)).ToList();
             if (other.Count == 0 || other[0].D <= OnGridTolFt) return default;   // at an intersection
             return other[0];
@@ -570,6 +612,29 @@ namespace StingTools.Core.Drawing.Dimensioning
         {
             if (p == null || origin == null || dir == null) return 0;
             return (p - origin).DotProduct(dir.Normalize());
+        }
+
+        /// <summary>
+        /// DTW-101: <see cref="PerpDistanceFt"/> as the view sees it — the component along
+        /// the view direction dropped, so a linked grid drawn at another elevation (its
+        /// curve sits at the link's Z) is measured by its plan distance, the same way as a
+        /// host grid, and the nearest grid is not decided by a height difference.
+        /// </summary>
+        internal static double PerpDistanceInViewFt(XYZ p, Line line, XYZ viewDir)
+        {
+            try
+            {
+                var o = line.Origin; var d = line.Direction;
+                var v = p - o;
+                var off = v - d * v.DotProduct(d);
+                if (viewDir != null && viewDir.GetLength() > 1e-9)
+                {
+                    var n = viewDir.Normalize();
+                    off = off - n * off.DotProduct(n);
+                }
+                return off.GetLength();
+            }
+            catch (Exception ex) { StingLog.Warn($"PerpDistanceInViewFt: {ex.Message}"); return double.MaxValue; }
         }
 
         internal static double PerpDistanceFt(XYZ p, Line line)

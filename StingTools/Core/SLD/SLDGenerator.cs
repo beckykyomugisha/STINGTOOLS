@@ -46,7 +46,10 @@ namespace StingTools.Core.SLD
 
     public static class SLDGenerator
     {
-        private const string DrawingTypeId = "elec-sld-A1-1to100";
+        // The SLD's drawing type is the one routing gives E / SLD (DrawingRouteRequests.Sld,
+        // shipped as "elec-sld-A1-NTS") — the same id SLD_Generate places the view on a sheet
+        // of. A hard-coded id here disagreed with the sheet whenever a project re-routed E / SLD.
+        // (Before that it stamped "elec-sld-A1-1to100", an id no drawing type had.)
 
         /// <summary>
         /// Result text for the user. Zero symbols is not a quiet success: it
@@ -195,8 +198,8 @@ namespace StingTools.Core.SLD
                         layoutOpts.SymbolHeightMm / 304.8, layoutOpts.LevelOffsetMm / 304.8);
 
                     StampViewStandard(view, standardId);
-                    StampDrawingType(view);
-                    tx.Commit();
+                    StampDrawingType(doc, view);
+                    StingTools.Core.Electrical.ElecTx.Commit(tx, null);
 
                     result.Success = true;
                     result.SLDView = view;
@@ -325,7 +328,7 @@ namespace StingTools.Core.SLD
                         var p = sldSymbol.LookupParameter("STING_SYMBOL_LABEL_ID");
                         if (p != null && !p.IsReadOnly) p.Set(newLabelId.Value.ToString());
                     }
-                    tx.Commit();
+                    StingTools.Core.Electrical.ElecTx.Commit(tx, null);
                 }
                 return true;
             }
@@ -358,7 +361,7 @@ namespace StingTools.Core.SLD
                     try { doc.Delete(id); }
                     catch (Exception ex) { StingLog.Warn($"Rebuild del {id}: {ex.Message}"); }
                 }
-                tx.Commit();
+                StingTools.Core.Electrical.ElecTx.Commit(tx, null);
             }
 
             // (roots scanned above, with the same scope as generation, so a
@@ -384,7 +387,7 @@ namespace StingTools.Core.SLD
                     if (layout.TotalWidth > 0)
                         xOffset += layout.TotalWidth + layoutOpts.RootGapMm / 304.8;
                 }
-                tx.Commit();
+                StingTools.Core.Electrical.ElecTx.Commit(tx, null);
             }
         }
 
@@ -585,11 +588,11 @@ namespace StingTools.Core.SLD
             catch (Exception ex) { StingLog.Warn($"StampViewStandard: {ex.Message}"); }
         }
 
-        private static void StampDrawingType(ViewDrafting view)
+        private static void StampDrawingType(Document doc, ViewDrafting view)
         {
             try
             {
-                StingTools.Core.Drawing.DrawingTypeStamper.Stamp(view, DrawingTypeId);
+                StingTools.Core.Drawing.DrawingTypeStamper.Stamp(view, StingTools.Core.Drawing.DrawingRouteResolver.IdFor(doc, StingTools.Core.Drawing.DrawingRouteRequests.Sld));
                 // Lock: the SLD is drawn 1:1 (true-mm layout, paper-sized text). Unlocked,
                 // drift checks / Sync Styles would push the drawing-type scale back.
                 StingTools.Core.Drawing.DrawingTypeStamper.SetLocked(view, true);

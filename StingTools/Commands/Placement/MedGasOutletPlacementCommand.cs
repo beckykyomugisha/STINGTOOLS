@@ -18,6 +18,10 @@
 // wall, anything else free-standing at the wall's face.
 //
 // Workflow tag: Placement_MedGasOutlets
+//
+// Workflow preset: no step params (every input is on the rooms). No dialog is
+// shown — the result goes to the step message (PresetDialog). With no room
+// carrying MGS_GAS_REQUIREMENT_TXT the step is skipped with that reason.
 
 using System;
 using System.Collections.Generic;
@@ -61,11 +65,12 @@ namespace StingTools.Commands.Placement
 
         /// <summary>
         /// The symbol for one gas: first a type that carries the gas as a TYPE parameter (some
-        /// manufacturer families do); then a keyword match. STING's own seed never matches the
-        /// first step — its MGS_GAS_TYPE_TXT is an instance parameter a FamilySymbol cannot
-        /// read (ROADMAP MG-1) — so it is found by its TERMINAL_UNIT_* type names, exact only.
-        /// Keywords are matched in order and whole-name-first, so "TERMINAL_UNIT_N2" does
-        /// not pick up TERMINAL_UNIT_N2O.
+        /// manufacturer families do); then a STING seed type whose spec declares the gas
+        /// (MedGasSeedTypeMap — the seed's MGS_GAS_TYPE_TXT is an instance parameter a
+        /// FamilySymbol cannot read, ROADMAP MG-1); then a keyword match, which keeps the
+        /// TERMINAL_UNIT_* names as a fallback when the seed spec cannot be read. Keywords are
+        /// matched in order and whole-name-first, so "TERMINAL_UNIT_N2" does not pick up
+        /// TERMINAL_UNIT_N2O.
         /// </summary>
         private static FamilySymbol FindSymbol(IList<FamilySymbol> symbols, string gas)
         {
@@ -81,6 +86,14 @@ namespace StingTools.Commands.Placement
                 catch (Exception ex) { StingLog.Warn($"MedGasOutlet type gas read: {ex.Message}"); return false; }
             });
             if (stamped != null) return stamped;
+
+            foreach (var typeName in MedicalGasFixtures.SeedTypes.TypesForGas(gas))
+            {
+                var seed = symbols.FirstOrDefault(s => IsOutletCategory(s)
+                    && MedicalGasFixtures.IsSeedFamily(s)
+                    && string.Equals(s.Name, typeName, StringComparison.Ordinal));
+                if (seed != null) return seed;
+            }
 
             foreach (var kw in GasFamilyKeywords[gas])
             {
@@ -137,10 +150,10 @@ namespace StingTools.Commands.Placement
 
             if (rooms.Count == 0)
             {
-                TaskDialog.Show("STING Med Gas Outlets",
+                PresetDialog.Show("STING Med Gas Outlets",
                     "No rooms with a 'MGS_GAS_REQUIREMENT_TXT' parameter found.\n\n" +
                     "Set this parameter on each clinical room to a comma-separated\n" +
-                    "list of gas codes, e.g.:  O2,VAC,MA4,N2O (medical air is MA4).");
+                    "list of gas codes, e.g.:  O2,VAC,MA4,N2O (medical air is MA4).", ref message);
                 return Result.Cancelled;
             }
 
@@ -327,7 +340,7 @@ namespace StingTools.Commands.Placement
                     sb.AppendLine($"  … and {warningList.Count - 8} more (see StingTools.log).");
             }
 
-            TaskDialog.Show("STING Medical Gas Outlet Placement", sb.ToString().TrimEnd());
+            PresetDialog.Show("STING Medical Gas Outlet Placement", sb.ToString().TrimEnd(), ref message);
             return Result.Succeeded;
         }
 

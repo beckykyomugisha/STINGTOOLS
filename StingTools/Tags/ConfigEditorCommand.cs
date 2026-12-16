@@ -34,13 +34,20 @@ namespace StingTools.Tags
             if (ctx == null) { TaskDialog.Show("STING", "No document open."); return Result.Failed; }
             Document doc = ctx.Doc;
 
-            // Find existing config
+            // Find existing config: beside the model, else the project overlay. Save always
+            // writes beside the model (savePath); reload reads whichever is in force.
             string projectDir = Path.GetDirectoryName(doc.PathName);
-            string configPath = null;
-            if (!string.IsNullOrEmpty(projectDir))
-                configPath = Path.Combine(projectDir, "project_config.json");
+            string savePath = string.IsNullOrEmpty(projectDir) ? null : Path.Combine(projectDir, "project_config.json");
+            var located = TagConfig.LocateProjectConfig(doc);
+            string configPath = located.Path ?? savePath;
 
-            bool configExists = configPath != null && File.Exists(configPath);
+            bool configExists = located.Path != null;
+            string foundNote = configExists
+                ? $"Config file found ({located.Source}): {configPath}" +
+                  (located.Shadowed != null
+                      ? $"\nNOT in force — shadowed by the file above and different from it:\n{located.Shadowed}"
+                      : "")
+                : "No project_config.json found (beside the model or in _BIM_COORD).";
 
             TaskDialog td = new TaskDialog("Tag Configuration Editor");
             td.MainInstruction = "Tag Configuration";
@@ -53,9 +60,7 @@ namespace StingTools.Tags
                 $"Functions:     {TagConfig.FuncMap.Count} function codes\n" +
                 $"Locations:     {string.Join(", ", TagConfig.LocCodes)}\n" +
                 $"Zones:         {string.Join(", ", TagConfig.ZoneCodes)}\n\n" +
-                (configExists
-                    ? $"Config file found: {configPath}"
-                    : "No project_config.json found.");
+                foundNote;
 
             td.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
                 "View Full Configuration",
@@ -85,7 +90,7 @@ namespace StingTools.Tags
                     break;
 
                 case TaskDialogResult.CommandLink2:
-                    SaveConfig(configPath, doc);
+                    SaveConfig(savePath, doc);
                     break;
 
                 case TaskDialogResult.CommandLink3:
@@ -320,36 +325,16 @@ namespace StingTools.Tags
 
             try
             {
-                var config = new Dictionary<string, object>
+                // TAGACC-19: one writer. TagConfig.SaveToFile writes every key TagConfig owns
+                // and keeps the rest of the file (SEQ_*, folder layout, COST_*, ...). This used
+                // to build its own 13-key dictionary and write it over the whole file.
+                if (!TagConfig.SaveToFile(path))
                 {
-                    { "DISC_MAP", TagConfig.DiscMap },
-                    { "SYS_MAP", TagConfig.SysMap },
-                    { "PROD_MAP", TagConfig.ProdMap },
-                    { "FUNC_MAP", TagConfig.FuncMap },
-                    { "LOC_CODES", TagConfig.LocCodes },
-                    { "ZONE_CODES", TagConfig.ZoneCodes },
-                    { "TAG_FORMAT", new Dictionary<string, object>
-                        {
-                            { "separator", TagConfig.Separator },
-                            { "num_pad", TagConfig.NumPad },
-                            { "segment_order", TagConfig.SegmentOrder }
-                        }
-                    },
-                    // GAP-UI-01: Advanced settings — included so users can see and edit them in the JSON
-                    { "AUTO_CORRECT_STATUS_FROM_PHASE", TagConfig.AutoCorrectStatusFromPhase },
-                    // Tagging behaviour switches (TAGACC-4 / -5). This save rewrites the file,
-                    // so leaving them out would silently reset them to their defaults.
-                    { "RENUMBER_ON_OVERWRITE", TagConfig.RenumberOnOverwrite },
-                    { "RETAG_MOVED_ELEMENTS", TagConfig.RetagMovedElements },
-                    { "SEQ_LOCK_MODE", TagConfig.SeqLockMode },
-                    // GAP-UI-02: Leader clearance margin — persisted at whatever the current config value is
-                    { "LEADER_CLEARANCE_MARGIN_FT", TagConfig.GetConfigDouble("LEADER_CLEARANCE_MARGIN_FT", 0.5) },
-                };
-
-                string json = JsonConvert.SerializeObject(config, Formatting.Indented);
-                string tmpPath = path + ".tmp";
-                File.WriteAllText(tmpPath, json);
-                File.Move(tmpPath, path, true);
+                    TaskDialog.Show("Save Failed",
+                        $"Could not save config:\n{path}\n\nIf the file is not valid JSON it was left untouched — " +
+                        "fix or move it and save again. Details are in the STING log.");
+                    return;
+                }
 
                 // GAP-6B: Reload config immediately after save so changes take effect
                 try

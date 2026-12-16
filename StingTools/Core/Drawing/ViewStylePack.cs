@@ -61,7 +61,23 @@ namespace StingTools.Core.Drawing
         /// carried through the extends fold — and read by nothing, so the
         /// presentation packs' 0.6–0.8 rendered identically to production.
         /// </summary>
-        [JsonProperty("lineWeightScale")] public double LineWeightScale { get; set; } = 1.0;
+        [JsonProperty("lineWeightScale")]
+        public double LineWeightScale
+        {
+            get => _lineWeightScale;
+            set { _lineWeightScale = value; _lineWeightScaleStated = true; }
+        }
+        private double _lineWeightScale = 1.0;
+        private bool _lineWeightScaleStated;
+
+        /// <summary>
+        /// DTW-174: true when the pack (its JSON, its appearance block, or code)
+        /// actually set <see cref="LineWeightScale"/>. The extends fold used to copy
+        /// any non-zero value, so a child's unstated DEFAULT 1.0 replaced its
+        /// parent's authored 0.6. Read-only (no setter) so ExtendsMerge's
+        /// reflection overlay never carries it.
+        /// </summary>
+        [JsonIgnore] public bool LineWeightScaleStated => _lineWeightScaleStated;
 
         /// <summary>
         /// DECLARATIVE — the text style a drawing produced with this pack
@@ -69,7 +85,9 @@ namespace StingTools.Core.Drawing
         /// height is a property of each text/tag TYPE), so there is nothing to
         /// apply to a view and this field deliberately does not try. It is a
         /// pre-flight target: the value names a text type the project is
-        /// expected to hold, and TemplateManager's style creators author it.
+        /// expected to hold, and TemplateManager's style creators author it
+        /// (every shipped value is in TemplateManager.TextStyleDefs, made by
+        /// Create Text Styles in the DrawingProductionSetup chain — DTW-64).
         ///
         /// Documented rather than removed because removing it would lose a
         /// stated intent; documented rather than left bare because an

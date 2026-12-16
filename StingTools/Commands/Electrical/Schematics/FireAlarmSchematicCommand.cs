@@ -43,10 +43,10 @@ namespace StingTools.Commands.Electrical.Schematics
 
             if (devices.Count == 0)
             {
-                TaskDialog.Show("STING Fire Alarm Schematic",
+                PresetDialog.Show("STING Fire Alarm Schematic",
                     "No Fire Alarm Device elements found in the project.\n\n" +
-                    "Populate FLS_SFTY_DEV_LOOP_TXT on fire alarm devices and re-run.");
-                return Result.Succeeded;
+                    "Populate FLS_SFTY_DEV_LOOP_TXT on fire alarm devices and re-run.", ref message);
+                return Result.Cancelled;
             }
 
             // Group devices by loop reference.
@@ -66,13 +66,12 @@ namespace StingTools.Commands.Electrical.Schematics
             {
                 tx.Start();
 
-                var view = CreateDraftingView(doc,
-                    $"STING - Fire Alarm Schematic - {DateTime.Now:yyyyMMdd}");
+                var view = StingTools.Core.Drawing.SchematicViewFactory.CreateOrReplace(doc, ViewName, out string viewError);
                 if (view == null)
                 {
-                    tx.RollBack();
-                    TaskDialog.Show("STING Fire Alarm Schematic",
-                        "Could not create a drafting view — no Drafting ViewFamilyType found.");
+                    StingTools.Core.Electrical.ElecTx.RollBackIfOpen(tx);
+                    message = "Could not make the drafting view: " + viewError;
+                    if (!PresetDialog.Quiet) TaskDialog.Show("STING Fire Alarm Schematic", message);
                     return Result.Failed;
                 }
 
@@ -163,7 +162,12 @@ namespace StingTools.Commands.Electrical.Schematics
                     }
                 }
 
-                tx.Commit();
+                StingTools.Core.Electrical.ElecTx.Commit(tx, null);
+
+                // Onto the sheet of the drawing type routing gives E / FIRE_ALARM_SCHEMATIC
+                // (stamped; a re-run's diagram replaces this one there).
+                string sheetLine = StingTools.Core.SLD.SldSheetPlacement.Place(doc,
+                    StingTools.Core.Drawing.DrawingRouteRequests.FireAlarmSchematic, view);
 
                 int realLoops = loopGroups.Count(g => g.Key != NoLoop);
                 string result =
@@ -175,7 +179,7 @@ namespace StingTools.Commands.Electrical.Schematics
                     result += $"\n\n{noLoopCount} device(s) have no loop set " +
                               $"({string.Join(" / ", LoopParams)} empty) and are drawn under " +
                               $"'{NoLoop}', not on a loop. Populate the loop and re-run.";
-                TaskDialog.Show("STING Fire Alarm Schematic", result);
+                PresetDialog.Show("STING Fire Alarm Schematic", result + "\n\n" + sheetLine, ref message);
             }
 
             return Result.Succeeded;
@@ -187,7 +191,10 @@ namespace StingTools.Commands.Electrical.Schematics
         // device tag and schedule already show: FLS_SFTY_DEV_LOOP_TXT, then
         // FLS_SFTY_LOOP_NR_TXT. ELC_FIRE_LOOP_REF, read here before, was defined
         // nowhere, so every device fell into one loop.
-        private static readonly string[] LoopParams = { "FLS_SFTY_DEV_LOOP_TXT", "FLS_SFTY_LOOP_NR_TXT" };
+        private static readonly string[] LoopParams = { ParamRegistry.FLS_DEV_LOOP, ParamRegistry.FLS_LOOP_NR };
+
+        // One view, redrawn on every run: a dated name left an orphan view per day.
+        private const string ViewName = "STING - Fire Alarm Schematic";
 
         private static string LoopOf(Element e)
         {
@@ -203,17 +210,6 @@ namespace StingTools.Commands.Electrical.Schematics
         /// filed unassigned devices under a loop nobody had defined.</summary>
         private const string NoLoop = "(no loop set)";
 
-        private static ViewDrafting CreateDraftingView(Document doc, string name)
-        {
-            var vft = new FilteredElementCollector(doc)
-                .OfClass(typeof(ViewFamilyType))
-                .Cast<ViewFamilyType>()
-                .FirstOrDefault(t => t.ViewFamily == ViewFamily.Drafting);
-            if (vft == null) return null;
-            var v = ViewDrafting.Create(doc, vft.Id);
-            try { v.Name = name; } catch { }
-            return v;
-        }
 
         private static double Mm(double mm) => mm / 304.8;
 

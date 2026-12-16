@@ -38,60 +38,72 @@ namespace StingTools.Commands.Plumbing
             try
             {
                 // ── Options dialog (simplified TaskDialog) ─────────────────
-                var scopeDlg = new TaskDialog("Drainage Schematic")
+                // In a workflow preset nobody can answer it: all drainage systems.
+                var dlgResult = TaskDialogResult.CommandLink1;
+                if (!PresetDialog.Quiet)
                 {
-                    MainInstruction = "Generate Drainage Riser Schematic",
-                    MainContent     = "Choose scope for the drainage schematic diagram.",
-                    CommonButtons   = TaskDialogCommonButtons.Cancel
-                };
-                scopeDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
-                    "All drainage systems in project",
-                    "Builds the schematic from all drainage/sanitary pipe systems.");
-                scopeDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink2,
-                    "Named system…",
-                    "Filter to a specific named plumbing system.");
+                    var scopeDlg = new TaskDialog("Drainage Schematic")
+                    {
+                        MainInstruction = "Generate Drainage Riser Schematic",
+                        MainContent     = "Choose scope for the drainage schematic diagram.",
+                        CommonButtons   = TaskDialogCommonButtons.Cancel
+                    };
+                    scopeDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
+                        "All drainage systems in project",
+                        "Builds the schematic from all drainage/sanitary pipe systems.");
+                    scopeDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink2,
+                        "Named system…",
+                        "Filter to a specific named plumbing system.");
+                    dlgResult = scopeDlg.Show();
+                }
 
-                var dlgResult = scopeDlg.Show();
+                var opts = new DrainageSchematicOptions
+                {
+                    StackSpacingMm      = 2000,
+                    ShowVents           = true,
+                    ShowFixtureSymbols  = true,
+                    ShowDnLabels        = true,
+                    ShowSlopeLabels     = true
+                };
 
                 string systemFilter = "";
                 if (dlgResult == TaskDialogResult.CommandLink2)
                 {
                     // Collect system names for picker
-                    var systemNames = CollectDrainageSystemNames(ctx.Doc);
+                    var systemNames = CollectDrainageSystemNames(ctx.Doc, opts.Classifications);
                     if (!systemNames.Any())
                     {
                         TaskDialog.Show("No Systems", "No drainage/sanitary pipe systems found in project.");
                         return Result.Cancelled;
                     }
 
-                    string joined = string.Join("\n", systemNames.Take(20));
-                    var picker = new TaskDialog("Select System")
-                    {
-                        MainInstruction = "Enter system name (exactly as listed):",
-                        MainContent     = $"Available systems:\n{joined}",
-                        CommonButtons   = TaskDialogCommonButtons.Ok | TaskDialogCommonButtons.Cancel
-                    };
-                    // Note: In production, replace with StingListPicker for proper selection
-                    if (picker.Show() != TaskDialogResult.Ok)
+                    // A real picker: the old "Select System" box only had OK / Cancel and then
+                    // used the FIRST system whatever was chosen.
+                    var picked = StingTools.Select.StingListPicker.Show(
+                        "Drainage Schematic — system", "Pick the drainage / sanitary system to draw.",
+                        systemNames.ToList());
+                    if (string.IsNullOrEmpty(picked))
                         return Result.Cancelled;
 
-                    systemFilter = systemNames.FirstOrDefault() ?? "";
+                    systemFilter = picked;
                 }
                 else if (dlgResult == TaskDialogResult.Cancel)
                 {
                     return Result.Cancelled;
                 }
 
-                var opts = new DrainageSchematicOptions
+                opts.SystemNameFilter = systemFilter;
+
+                // DTW-120: fit the drawing to the slot of the sheet it goes on.
+                if (StingTools.Core.Drawing.SchematicViewFactory.TryGetSlotPaperSize(ctx.Doc,
+                        StingTools.Core.Drawing.DrawingRouteRequests.DrainageSchematic,
+                        out double slotW, out double slotH, out int typeScale, out string slotNote))
                 {
-                    SystemNameFilter    = systemFilter,
-                    StackSpacingMm      = 800,
-                    LevelHeightMm       = 3000,
-                    ShowVents           = true,
-                    ShowFixtureSymbols  = true,
-                    ShowDnLabels        = true,
-                    ShowSlopeLabels     = true
-                };
+                    opts.SlotWidthMm = slotW;
+                    opts.SlotHeightMm = slotH;
+                }
+                else StingLog.Warn($"PlumbDrainageSchematicCommand: no slot size ({slotNote}) — drawn without a fit check.");
+                if (typeScale > 0) opts.MinScale = typeScale;
 
                 // ── Generate ───────────────────────────────────────────────
                 SchematicResult schResult = null;
@@ -102,7 +114,26 @@ namespace StingTools.Commands.Plumbing
                     try
                     {
                         schResult = DrainageSchematicGenerator.Generate(ctx.Doc, opts);
-                        t.Commit();
+                        // Nothing real drawn: keep no empty drafting view, say why.
+                        if (schResult == null || schResult.ViewId == ElementId.InvalidElementId || schResult.NodesDrawn == 0)
+                        {
+                            t.RollBack();
+                            string why = schResult?.Warnings.FirstOrDefault() ?? "no drainage stack was found to draw.";
+                            PresetDialog.Show("Drainage Schematic",
+                                "No drainage schematic was drawn: " + why +
+                                "\n\nModel the sanitary / vent pipework (systems classified Sanitary or Vent) and re-run.",
+                                ref message);
+                            return Result.Cancelled;
+                        }
+                        // DTW-124: a rolled-back commit (a failure handler, a regeneration
+                        // error) used to be reported as "created successfully".
+                        var status = t.Commit();
+                        if (status != TransactionStatus.Committed)
+                        {
+                            message = $"The drainage schematic was not saved: the transaction ended {status}.";
+                            StingLog.Warn($"PlumbDrainageSchematicCommand: commit returned {status}.");
+                            return Result.Failed;
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -113,21 +144,17 @@ namespace StingTools.Commands.Plumbing
                     }
                 }
 
-                if (schResult == null)
-                {
-                    message = "Schematic result was null.";
-                    return Result.Failed;
-                }
+                var schView = ctx.Doc.GetElement(schResult.ViewId) as View;
+
+                // Onto the sheet of the drawing type routing gives P / DRAINAGE_SCHEMATIC
+                // (stamped; a re-run's diagram replaces this one there).
+                string sheetLine = StingTools.Core.SLD.SldSheetPlacement.Place(ctx.Doc,
+                    StingTools.Core.Drawing.DrawingRouteRequests.DrainageSchematic, schView);
 
                 // ── Activate the new view ──────────────────────────────────
-                if (schResult.ViewId != ElementId.InvalidElementId)
+                if (schView != null && !PresetDialog.Quiet)
                 {
-                    try
-                    {
-                        var view = ctx.Doc.GetElement(schResult.ViewId) as View;
-                        if (view != null)
-                            ctx.UIDoc.ActiveView = view;
-                    }
+                    try { ctx.UIDoc.ActiveView = schView; }
                     catch (Exception ex)
                     {
                         StingLog.Warn($"Could not activate schematic view: {ex.Message}");
@@ -138,7 +165,12 @@ namespace StingTools.Commands.Plumbing
                 // ── Result panel ───────────────────────────────────────────
                 var sb = new StringBuilder();
                 sb.AppendLine($"Drainage schematic created successfully.");
-                sb.AppendLine($"  Stacks / nodes drawn : {schResult.NodesDrawn}");
+                sb.AppendLine($"  {sheetLine}");
+                sb.AppendLine($"  Scale                : 1:{schResult.Scale}");
+                sb.AppendLine($"  Stacks drawn         : {schResult.NodesDrawn}");
+                sb.AppendLine($"  Branches drawn       : {schResult.BranchesDrawn}");
+                sb.AppendLine($"  Vents drawn          : {schResult.VentsDrawn}");
+                sb.AppendLine($"  Levels labelled      : {schResult.LevelsLabelled}");
                 sb.AppendLine($"  Detail lines drawn   : {schResult.LinesDrawn}");
                 sb.AppendLine($"  Annotations placed   : {schResult.AnnotationsPlaced}");
                 sb.AppendLine($"  View ID              : {schResult.ViewId?.Value}");
@@ -153,7 +185,7 @@ namespace StingTools.Commands.Plumbing
                         sb.AppendLine($"  … and {schResult.Warnings.Count - 10} more (see STING log).");
                 }
 
-                TaskDialog.Show("Drainage Schematic", sb.ToString());
+                PresetDialog.Show("Drainage Schematic", sb.ToString(), ref message);
                 StingLog.Info($"PlumbDrainageSchematicCommand: nodes={schResult.NodesDrawn}, lines={schResult.LinesDrawn}");
                 return Result.Succeeded;
             }
@@ -165,26 +197,35 @@ namespace StingTools.Commands.Plumbing
             }
         }
 
-        private static List<string> CollectDrainageSystemNames(Document doc)
+        /// <summary>
+        /// Names of the PipingSystem instances classified as drainage (Sanitary). These
+        /// are the names the schematic's system filter matches — exactly — against each
+        /// pipe's MEPSystem. (The picker used to list piping-system TYPE names of every
+        /// pipe, cold water included, one parameter read per pipe; a type name never
+        /// equals an instance name, so a pick could draw nothing.) Vent systems are not
+        /// offered: the schematic draws stacks, and finds each stack's vent itself.
+        /// </summary>
+        private static List<string> CollectDrainageSystemNames(Document doc, ICollection<PipeSystemType> classifications)
         {
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                var pipes = new FilteredElementCollector(doc)
-                    .OfClass(typeof(Pipe))
+                var systems = new FilteredElementCollector(doc)
+                    .OfClass(typeof(PipingSystem))
                     .WhereElementIsNotElementType()
-                    .Cast<Pipe>();
+                    .Cast<PipingSystem>();
 
-                foreach (var p in pipes)
+                foreach (var ps in systems)
                 {
                     try
                     {
-                        var sys = p.get_Parameter(BuiltInParameter.RBS_PIPING_SYSTEM_TYPE_PARAM)?
-                                   .AsValueString() ?? "";
-                        if (!string.IsNullOrEmpty(sys))
-                            names.Add(sys);
+                        if (ps.SystemType == PipeSystemType.Vent) continue;
+                        if (classifications != null && classifications.Count > 0 && !classifications.Contains(ps.SystemType))
+                            continue;
+                        if (!string.IsNullOrWhiteSpace(ps.Name))
+                            names.Add(ps.Name.Trim());
                     }
-                    catch { /* skip */ }
+                    catch (Exception ex) { StingLog.Warn($"CollectDrainageSystemNames: system {ps.Id}: {ex.Message}"); }
                 }
             }
             catch (Exception ex)
@@ -209,8 +250,6 @@ namespace StingTools.Commands.Plumbing
         private const double ThresholdMidKpa    = 200.0;
         private const double ThresholdHighKpa   = 500.0;
 
-        // PLM_PRESSURE_KPA shared parameter name (from ParamRegistry)
-        private const string ParamPressureKpa   = "PLM_PRESSURE_KPA";
 
         public Result Execute(ExternalCommandData commandData,
                               ref string message, ElementSet elements)
@@ -280,6 +319,7 @@ namespace StingTools.Commands.Plumbing
                             .Cast<Pipe>()
                             .ToList();
 
+                        string pressureParam = ParamRegistry.PLM_PRESSURE_KPA;
                         foreach (var pipe in pipesInView)
                         {
                             double pressureKpa = GetPipePressure(pipe, network, entryPressureKpa);
@@ -325,14 +365,23 @@ namespace StingTools.Commands.Plumbing
 
                             view.SetElementOverrides(pipe.Id, ogs);
 
-                            // Write pressure parameter
+                            // Write pressure parameter — one lookup, storage-aware. PLM_PRESSURE_KPA
+                            // is TEXT in MR_PARAMETERS.txt, so Set(double) always threw and the
+                            // stamp was never written.
                             try
                             {
-                                var param = pipe.LookupParameter(ParamPressureKpa);
+                                var param = pipe.LookupParameter(pressureParam);
                                 if (param != null && !param.IsReadOnly)
-                                    param.Set(pressureKpa);
+                                {
+                                    if (param.StorageType == StorageType.String)
+                                        param.Set(pressureKpa.ToString("F0", System.Globalization.CultureInfo.InvariantCulture));
+                                    else if (param.StorageType == StorageType.Double)
+                                        param.Set(pressureKpa);
+                                    else if (param.StorageType == StorageType.Integer)
+                                        param.Set((int)Math.Round(pressureKpa));
+                                }
                             }
-                            catch { /* parameter may not exist — non-fatal */ }
+                            catch (Exception ex) { StingLog.Warn($"PlumbPressureZone: stamp pipe {pipe.Id}: {ex.Message}"); }
                         }
 
                         t.Commit();
@@ -382,25 +431,24 @@ namespace StingTools.Commands.Plumbing
         {
             try
             {
-                // Try existing PLM_PRESSURE_KPA param first
-                var param = pipe.LookupParameter(ParamPressureKpa);
-                if (param != null && param.AsDouble() > 0)
-                    return param.AsDouble();
-
-                // Look up pressure via the matching network edge (pipes are edges, not nodes)
-                long pipeIdVal = pipe.Id.Value;
-                var matchingEdge = network.Edges
-                    .FirstOrDefault(e => e.PipeId?.Value == pipeIdVal);
-                if (matchingEdge != null)
-                    return Math.Max(0, matchingEdge.To?.PressureKpa ?? matchingEdge.From?.PressureKpa ?? 0);
+                // The pipe's own network node — an O(1) lookup in the network's id index
+                // (this was a linear scan of every edge per pipe). The PLM_PRESSURE_KPA
+                // stamp is not read back: it is this command's own output, and reading it
+                // first would freeze the first run's values forever.
+                if (network.ById.TryGetValue(pipe.Id.Value, out var node)
+                    && (node.Upstream.Count + node.Downstream.Count) > 0)
+                    return Math.Max(0, node.PressureKpa);
 
                 // Estimate from Z elevation (static head from entry)
                 double elev    = pipe.get_Parameter(BuiltInParameter.Z_OFFSET_VALUE)?.AsDouble() ?? 0;
-                const double RhoGKpaPerFt = 9.807 / 0.3048 * 0.001;
+                // ρg = 9.807 kPa per metre of head = 9.807 × 0.3048 kPa per foot
+                // (was 9.807 / 0.3048 × 0.001 — about 93× too small).
+                const double RhoGKpaPerFt = 9.807 * 0.3048;
                 return Math.Max(0, entryKpa - elev * RhoGKpaPerFt);
             }
-            catch
+            catch (Exception ex)
             {
+                StingLog.Warn($"PlumbPressureZone: pressure of pipe {pipe?.Id}: {ex.Message}");
                 return entryKpa * 0.5;
             }
         }
@@ -645,30 +693,46 @@ namespace StingTools.Commands.Plumbing
             if (ctx?.Doc == null) { message = "No active document."; return Result.Failed; }
             var doc = ctx.Doc;
 
-            // Scope picker
-            var scopeDlg = new TaskDialog("Supply Schematic")
+            // Scope picker — in a workflow preset nobody can answer it: schematic only.
+            bool exportDxf = false;
+            if (!PresetDialog.Quiet)
             {
-                MainInstruction = "Generate Water Supply Schematic",
-                MainContent     = "Choose scope and outputs for the supply schematic.",
-                CommonButtons   = TaskDialogCommonButtons.Cancel
-            };
-            scopeDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
-                "Schematic only (drafting view)");
-            scopeDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink2,
-                "Schematic + export DXF",
-                "Drops a .dxf into <project>/_BIM_COORD/exports/ alongside the view.");
-            var pick = scopeDlg.Show();
-            if (pick == TaskDialogResult.Cancel) return Result.Cancelled;
-            bool exportDxf = pick == TaskDialogResult.CommandLink2;
+                var scopeDlg = new TaskDialog("Supply Schematic")
+                {
+                    MainInstruction = "Generate Cold Water Supply Schematic",
+                    MainContent     = "Draws the domestic cold water network (pipes on systems classified " +
+                                      "Domestic Cold Water) and places it on the DCW schematic sheet.",
+                    CommonButtons   = TaskDialogCommonButtons.Cancel
+                };
+                scopeDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink1,
+                    "Schematic only (drafting view)");
+                scopeDlg.AddCommandLink(TaskDialogCommandLinkId.CommandLink2,
+                    "Schematic + export DXF",
+                    "Drops a .dxf into the project's DXF export folder alongside the view.");
+                var pick = scopeDlg.Show();
+                if (pick == TaskDialogResult.Cancel) return Result.Cancelled;
+                exportDxf = pick == TaskDialogResult.CommandLink2;
+            }
 
             // Read inlet pressure + DXF target version from project config
             var cfg = PlumbingSystemConfig.Load(doc);
             double inletKpa = Math.Max(0, cfg.SupplyPressureBarAtEntry) * 100.0;
+            // The inlet pressure counts as set only when the project has a saved plumbing
+            // configuration; otherwise it is the class default and must not be printed as
+            // a modelled pressure.
+            bool pressureConfigured = false;
+            try
+            {
+                string cfgPath = PlumbingSystemConfig.ProjectConfigPath(doc);
+                pressureConfigured = !string.IsNullOrEmpty(cfgPath) && System.IO.File.Exists(cfgPath) && inletKpa > 0;
+            }
+            catch (Exception ex) { StingLog.Warn($"PlumbSupplySchematic: plumbing config path: {ex.Message}"); }
 
             var opts = new SupplySchematicOptions
             {
                 SystemNameFilter     = "",            // all supply systems
-                InletPressureKpa     = inletKpa > 0 ? inletKpa : 300.0,
+                InletPressureKpa     = inletKpa,
+                InletPressureConfigured = pressureConfigured,
                 ExportDxf            = exportDxf,
                 DxfAutoCadVersion    = string.IsNullOrWhiteSpace(cfg.DxfAutoCadVersion)
                                           ? "R2010" : cfg.DxfAutoCadVersion,
@@ -677,6 +741,17 @@ namespace StingTools.Commands.Plumbing
                 ShowAccessorySymbols = true
             };
 
+            // DTW-120: fit the drawing to the slot of the sheet it goes on.
+            if (StingTools.Core.Drawing.SchematicViewFactory.TryGetSlotPaperSize(doc,
+                    StingTools.Core.Drawing.DrawingRouteRequests.DcwSchematic,
+                    out double slotW, out double slotH, out int typeScale, out string slotNote))
+            {
+                opts.SlotWidthMm = slotW;
+                opts.SlotHeightMm = slotH;
+            }
+            else StingLog.Warn($"PlumbSupplySchematic: no slot size ({slotNote}) — drawn without a fit check.");
+            if (typeScale > 0) opts.MinScale = typeScale;
+
             SupplySchematicResult result;
             try
             {
@@ -684,7 +759,25 @@ namespace StingTools.Commands.Plumbing
                 {
                     tx.Start();
                     result = SupplySchematicGenerator.Generate(doc, opts);
-                    tx.Commit();
+                    // Nothing real drawn: keep no empty drafting view, say why.
+                    if (result.ViewId == null || result.ViewId == ElementId.InvalidElementId || result.PipesDrawn == 0)
+                    {
+                        tx.RollBack();
+                        string why = result.Warnings.FirstOrDefault() ?? "no cold water pipe could be laid out from an inlet.";
+                        PresetDialog.Show("Supply Schematic",
+                            "No cold water supply schematic was drawn: " + why +
+                            "\n\nModel the cold water pipework on a system classified Domestic Cold Water and re-run.",
+                            ref message);
+                        return Result.Cancelled;
+                    }
+                    // DTW-124: report a rolled-back commit, not a schematic that is not there.
+                    var status = tx.Commit();
+                    if (status != TransactionStatus.Committed)
+                    {
+                        message = $"The supply schematic was not saved: the transaction ended {status}.";
+                        StingLog.Warn($"PlumbSupplySchematic: commit returned {status}.");
+                        return Result.Failed;
+                    }
                 }
             }
             catch (Exception ex)
@@ -694,9 +787,20 @@ namespace StingTools.Commands.Plumbing
                 return Result.Failed;
             }
 
-            var panel = StingResultPanel.Create("Supply Schematic");
-            panel.SetSubtitle($"Inlet pressure: {opts.InletPressureKpa:F0} kPa");
+            var schView = doc.GetElement(result.ViewId) as View;
+            // Onto the sheet of the drawing type routing gives P / DCW_SCHEMATIC
+            // (stamped; a re-run's diagram replaces this one there).
+            string sheetLine = StingTools.Core.SLD.SldSheetPlacement.Place(doc,
+                StingTools.Core.Drawing.DrawingRouteRequests.DcwSchematic, schView);
+
+            var panel = StingResultPanel.Create("Supply Schematic (DCW)");
+            panel.SetSubtitle(opts.InletPressureConfigured
+                ? $"Inlet pressure: {opts.InletPressureKpa:F0} kPa (plumbing config){(result.SourceAssumed ? " — source assumed, pressures indicative" : "")}"
+                : "Inlet pressure: not configured — pressures not shown");
+            panel.AddSection("SOURCE").Text(string.IsNullOrEmpty(result.SourceDescription) ? "—" : result.SourceDescription);
+            panel.AddSection("SHEET").Text(sheetLine);
             panel.AddSection("SUMMARY")
+                 .Metric("Scale",             $"1:{result.Scale}")
                  .Metric("Pipes drawn",       result.PipesDrawn.ToString())
                  .Metric("Accessories drawn", result.AccessoriesDrawn.ToString())
                  .Metric("Fixtures drawn",    result.FixturesDrawn.ToString());
@@ -707,11 +811,11 @@ namespace StingTools.Commands.Plumbing
                 panel.AddSection("WARNINGS");
                 foreach (var w in result.Warnings.Take(20)) panel.Text("⚠ " + w);
             }
-            panel.Show();
+            PresetDialog.Show(panel, ref message);
 
-            if (result.ViewId != null && result.ViewId != ElementId.InvalidElementId)
+            if (schView != null && !PresetDialog.Quiet)
             {
-                try { ctx.UIDoc.ActiveView = doc.GetElement(result.ViewId) as View; }
+                try { ctx.UIDoc.ActiveView = schView; }
                 catch (Exception ex) { StingLog.Warn($"ActivateView: {ex.Message}"); }
             }
             return Result.Succeeded;

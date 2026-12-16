@@ -969,9 +969,8 @@ namespace StingTools.Core
                     case StorageType.Double: return p.AsDouble();
                     case StorageType.Integer: return p.AsInteger();
                     case StorageType.String:
-                        string s = p.AsString();
-                        return double.TryParse(s, System.Globalization.NumberStyles.Any,
-                            System.Globalization.CultureInfo.InvariantCulture, out double v) ? v : defaultValue;
+                        // NumberText: "2,5" is 2.5, not the 25 NumberStyles.Any made of it (ELEC-30).
+                        return NumberText.TryParse(p.AsString(), out double v) ? v : defaultValue;
                     default: return defaultValue;
                 }
             }
@@ -1729,10 +1728,14 @@ namespace StingTools.Core
                 foreach (var box in boxes)
                 {
                     string name = box?.Name ?? "";
-                    int sep = name.IndexOf("::", StringComparison.OrdinalIgnoreCase);
-                    if (sep < 0 || !name.StartsWith("STING-LOC", StringComparison.OrdinalIgnoreCase)) continue;
-                    string loc = name.Substring(sep + 2).Trim();
-                    if (string.IsNullOrEmpty(loc)) continue;
+                    // DTW-93: the same segment rule as the planner (ScopeBoxNames). A code
+                    // with a space, or "STING-LOCATION::X", used to become a LOC here while
+                    // the planner refused it; now both refuse it, and it is logged.
+                    if (!Drawing.ScopeBoxNames.TryParseLoc(name, out var loc, out var reason))
+                    {
+                        if (reason != null) StingLog.Warn($"BuildScopeBoxLocIndex: '{name}' ignored — {reason}");
+                        continue;
+                    }
 
                     BoundingBoxXYZ bb = box.get_BoundingBox(null);
                     if (bb == null) continue;
@@ -1751,6 +1754,40 @@ namespace StingTools.Core
                 StingLog.Warn($"BuildScopeBoxLocIndex: {ex.Message}");
             }
             return result;
+        }
+
+        /// <summary>
+        /// DTW-144 — every scope box whose name claims (or nearly claims) a STING-LOC /
+        /// STING-ZONE / STING-AREA prefix and does not parse, as "'name' — reason"
+        /// (ScopeBoxNameAudit). The strict grammar (DTW-93) refuses them and the elements
+        /// inside take the fallback LOC / ZONE; this is what tagging and the Drawing Doctor
+        /// show so the refusal is seen. The latest result is handed to
+        /// <see cref="TaggingStats.CurrentScopeBoxNameProblems"/> for the tagging report.
+        /// </summary>
+        public static List<string> AuditScopeBoxNames(Document doc)
+        {
+            var problems = new List<string>();
+            if (doc == null) { TaggingStats.CurrentScopeBoxNameProblems = problems; return problems; }
+            try
+            {
+                foreach (var box in new FilteredElementCollector(doc)
+                             .OfCategory(BuiltInCategory.OST_VolumeOfInterest)
+                             .WhereElementIsNotElementType())
+                {
+                    string name = box?.Name ?? "";
+                    string why = Drawing.ScopeBoxNameAudit.Problem(name);
+                    if (why != null) problems.Add($"'{name}' — {why}");
+                }
+            }
+            catch (Exception ex)
+            {
+                StingLog.Warn($"AuditScopeBoxNames: {ex.Message}");
+                problems.Add($"(the scope-box names could not be checked: {ex.Message})");
+            }
+            if (problems.Count > 0)
+                StingLog.Warn($"Scope boxes whose STING-LOC/ZONE/AREA name does not parse ({problems.Count}): " + string.Join("; ", problems));
+            TaggingStats.CurrentScopeBoxNameProblems = problems;
+            return problems;
         }
 
         /// <summary>
@@ -1777,6 +1814,59 @@ namespace StingTools.Core
             }
             return null;
         }
+
+        /// <summary>
+        /// The ZONE twin of <see cref="BuildScopeBoxLocIndex"/>: every scope box named
+        /// <c>STING-ZONE::&lt;zoneCode&gt;</c> becomes a plan rectangle tagged with that
+        /// zone code (carried in <see cref="ScopeBoxLoc.Loc"/>). A name that claims the
+        /// prefix but fails the grammar (<see cref="Drawing.ScopeBoxNames.TryParseZone"/>)
+        /// is skipped and logged — its code would otherwise land in the tag. Same
+        /// containment rules as LOC: plan extents only, so draw zone boxes UNROTATED.
+        /// </summary>
+        public static List<ScopeBoxLoc> BuildScopeBoxZoneIndex(Document doc)
+        {
+            var result = new List<ScopeBoxLoc>();
+            if (doc == null) return result;
+            try
+            {
+                var boxes = new FilteredElementCollector(doc)
+                    .OfCategory(BuiltInCategory.OST_VolumeOfInterest)
+                    .WhereElementIsNotElementType()
+                    .ToList();
+                foreach (var box in boxes)
+                {
+                    string name = box?.Name ?? "";
+                    if (!Drawing.ScopeBoxNames.TryParseZone(name, out var zone, out var reason))
+                    {
+                        if (reason != null) StingLog.Warn($"BuildScopeBoxZoneIndex: '{name}' ignored — {reason}");
+                        continue;
+                    }
+
+                    BoundingBoxXYZ bb = box.get_BoundingBox(null);
+                    if (bb == null) continue;
+                    result.Add(new ScopeBoxLoc
+                    {
+                        Loc = zone,
+                        MinX = Math.Min(bb.Min.X, bb.Max.X),
+                        MinY = Math.Min(bb.Min.Y, bb.Max.Y),
+                        MaxX = Math.Max(bb.Min.X, bb.Max.X),
+                        MaxY = Math.Max(bb.Min.Y, bb.Max.Y),
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                StingLog.Warn($"BuildScopeBoxZoneIndex: {ex.Message}");
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// ZONE from the SMALLEST <c>STING-ZONE::*</c> scope box containing the element's
+        /// bounding-box centre (XY), or null — <see cref="DetectLocFromScopeBox"/> for ZONE.
+        /// </summary>
+        public static string DetectZoneFromScopeBox(List<ScopeBoxLoc> scopeBoxes, Element el)
+            => DetectLocFromScopeBox(scopeBoxes, el);
 
         /// <summary>
         /// Fallback for a token the detection layer could not derive (TOKPOL-1).
@@ -2393,6 +2483,14 @@ namespace StingTools.Core
             /// boxes exist (the common case).</summary>
             public List<ScopeBoxLoc> ScopeBoxLocs { get; set; }
 
+            /// <summary>Cached STING-ZONE::&lt;zone&gt; scope-box plan rectangles — the
+            /// ZONE twin of <see cref="ScopeBoxLocs"/>. Empty when none exist.</summary>
+            public List<ScopeBoxLoc> ScopeBoxZones { get; set; }
+
+            /// <summary>DTW-144: scope boxes whose STING-LOC / ZONE / AREA name does not
+            /// parse ("'name' — reason"). Elements inside them took the fallback LOC / ZONE.</summary>
+            public List<string> ScopeBoxNameProblems { get; set; } = new List<string>();
+
             /// <summary>GAP-019: Configurable default STATUS (from project_config.json or "NEW").</summary>
             public string DefaultStatus { get; set; } = "NEW";
 
@@ -2495,6 +2593,11 @@ namespace StingTools.Core
                             && (DateTime.UtcNow - _cached.time) < _cacheTtl
                             && _cached.ctx.IsValid())
                         {
+                            // DTW-145: the tagging report reads the box-name audit from
+                            // TaggingStats; a reused context must hand it its own audit, or the
+                            // report shows whichever model was audited last.
+                            TaggingStats.CurrentScopeBoxNameProblems =
+                                _cached.ctx.ScopeBoxNameProblems ?? new List<string>();
                             return _cached.ctx;
                         }
                     }
@@ -2539,6 +2642,9 @@ namespace StingTools.Core
                     CachedGrids = grids,
                     // Phase 192 (A4) — STING-LOC scope-box rectangles for site elements
                     ScopeBoxLocs = SpatialAutoDetect.BuildScopeBoxLocIndex(doc),
+                    ScopeBoxZones = SpatialAutoDetect.BuildScopeBoxZoneIndex(doc),
+                    // DTW-144 — named in the tagging result (TaggingStats), not only the log.
+                    ScopeBoxNameProblems = SpatialAutoDetect.AuditScopeBoxNames(doc),
                     // Apply config overrides for STATUS/REV defaults
                     DefaultStatus = !string.IsNullOrEmpty(TagConfig.StatusDefault) ? TagConfig.StatusDefault : "NEW",
                     DefaultRev = !string.IsNullOrEmpty(TagConfig.RevDefault) ? TagConfig.RevDefault : "P01",
@@ -2929,6 +3035,21 @@ namespace StingTools.Core
                     string zone = SpatialAutoDetect.DetectZoneSpatial(doc, el, ctx.RoomIndex);
                     bool zoneFromSpatial = !string.IsNullOrEmpty(zone);
 
+                    // STING-ZONE::<code> scope-box containment, with LOC's precedence: a
+                    // room / department / workset signal wins; a box beats the neighbour
+                    // copy and the policy default.
+                    bool zoneFromScopeBox = false;
+                    if (!zoneFromSpatial)
+                    {
+                        string sbZone = SpatialAutoDetect.DetectZoneFromScopeBox(ctx?.ScopeBoxZones, el);
+                        if (!string.IsNullOrEmpty(sbZone))
+                        {
+                            zone = sbZone;
+                            zoneFromSpatial = true;
+                            zoneFromScopeBox = true;
+                        }
+                    }
+
                     // Phase 68 (NEW-02): as for LOC — inherit from the nearest tagged element
                     // before the Z01 default fills the slot.
                     if (!overwrite && !zoneFromSpatial
@@ -2955,7 +3076,7 @@ namespace StingTools.Core
                     result.ZoneDetected = zoneFromSpatial;
 
                     // Track ZONE detection source
-                    string zoneSource = zoneFromSpatial ? "Room" : "Default";
+                    string zoneSource = zoneFromScopeBox ? "ScopeBox" : zoneFromSpatial ? "Room" : "Default";
                     ParameterHelpers.SetString(el, ParamRegistry.ZONE_SOURCE, zoneSource, overwrite: overwrite);
                 }
             }
@@ -3271,16 +3392,13 @@ namespace StingTools.Core
             catch (Exception ex) { StingLog.Warn($"BuildSpatialCandidateCache: {ex.Message}"); }
         }
 
-        /// <summary>TAGACC-11: vertical tolerance for "same floor" when either element has no level (about 1.5 m).</summary>
-        private const double SameFloorToleranceFt = 5.0;
 
         /// <summary>
         /// TAGACC-11: true when every value <paramref name="tokens"/> would copy from
-        /// <paramref name="neighbour"/> was derived for it rather than defaulted. LOC must
-        /// not come from "Default", "ProjectInfo" or "Proximity"; ZONE not from "Default" or
-        /// "Proximity"; SYS / FUNC not from the category or discipline fallback (detection
-        /// layer 6 or 7). An element tagged before sources were recorded (blank source,
-        /// layer 0) is accepted, as before.
+        /// <paramref name="neighbour"/> was derived for it rather than defaulted. The rules
+        /// are <see cref="ProximityRule"/> (TAGACC-21): LOC / ZONE only from a High-band
+        /// source of <see cref="TokenConfidenceBands"/>, SYS / FUNC not from detection layer
+        /// 6 or 7; a blank source or layer 0 (tagged before sources were recorded) is accepted.
         /// </summary>
         private static bool NeighbourValuesAreDerived(Element neighbour, string[] tokens)
         {
@@ -3289,17 +3407,17 @@ namespace StingTools.Core
                 if (t == ParamRegistry.LOC)
                 {
                     string src = ParameterHelpers.GetString(neighbour, ParamRegistry.LOC_SOURCE);
-                    if (src == "Default" || src == "ProjectInfo" || src == "Proximity") return false;
+                    if (!ProximityRule.LocIsCopyable(src)) return false;
                 }
                 else if (t == ParamRegistry.ZONE)
                 {
                     string src = ParameterHelpers.GetString(neighbour, ParamRegistry.ZONE_SOURCE);
-                    if (src == "Default" || src == "Proximity") return false;
+                    if (!ProximityRule.ZoneIsCopyable(src)) return false;
                 }
                 else if (t == ParamRegistry.SYS || t == ParamRegistry.FUNC)
                 {
                     int layer = ParameterHelpers.GetInt(neighbour, ParamRegistry.SYS_DETECT_LAYER, 0);
-                    if (layer >= 6) return false;
+                    if (!ProximityRule.SysIsCopyable(layer)) return false;
                 }
             }
             return true;
@@ -3355,8 +3473,9 @@ namespace StingTools.Core
                     if (cand == null) return false;
                     ElementId cl = cand.LevelId;
                     bool cHasLevel = cl != null && cl != ElementId.InvalidElementId;
-                    if (elHasLevel && cHasLevel) { if (cl != elLevel) return false; }
-                    else if (Math.Abs(cPoint.Z - point.Z) > SameFloorToleranceFt) return false;
+                    if (!ProximityRule.SameFloor(elHasLevel ? elLevel.Value : 0,
+                                                 cHasLevel ? cl.Value : 0,
+                                                 cPoint.Z - point.Z)) return false;
                     return NeighbourValuesAreDerived(cand, tokensToCopy);
                 }
 
@@ -4523,29 +4642,14 @@ namespace StingTools.Core
                 // "01" on a ground-floor plan.
                 var map = BuildLevelMap(doc);
 
-                var levelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                foreach (View view in vpViews)
-                {
-                    Level lvl = view.GenLevel;
-                    if (lvl == null) continue;
-
-                    string code = (map != null && map.TryGetValue(lvl.Name, out string m))
-                        ? m
-                        : IsoLevelCode.FromNameOnly(lvl.Name);
-                    if (string.IsNullOrEmpty(code)) continue;
-
-                    levelCounts.TryGetValue(code, out int c);
-                    levelCounts[code] = c + 1;
-                }
-
-                if (levelCounts.Count == 0) return IsoLevelCode.NotApplicable;
-                if (levelCounts.Count == 1) return levelCounts.Keys.First();
-
+                // DTW-129: the code per level is the one the ISO sheet NUMBER takes
+                // (SheetNumberPolicy.LevelToken over the same map), so the stamp and the
+                // number agree on a level the project declares a code for.
                 // A sheet drawing several storeys is ZZ -- "applies to more than one
                 // level" -- and that is a real ISO code, not a fallback. Naming the
                 // most common one would state that the sheet covers that storey and
                 // silently drop the others.
-                return IsoLevelCode.Multiple;
+                return SheetLevelCode.ForSheet(vpViews.Select(v => v.GenLevel?.Name), map);
             }
             catch (Exception ex)
             {
@@ -4567,28 +4671,33 @@ namespace StingTools.Core
         private static Dictionary<string, string> BuildLevelMap(Document doc)
         {
             if (doc == null) return null;
-            string key = doc.PathName + "|" + doc.GetHashCode();
-            if (_levelMap != null && _levelMapDocKey == key) return _levelMap;
+            // DTW-138: keyed on what the map is built from — every level's id, name,
+            // elevation and storey flag, and spatial_codes.json's timestamp — not the
+            // document alone. The retag inside SheetNumbering.Apply reused a map from
+            // before a level rename / insert or a level-code edit.
+            string key;
+            try { key = LevelMapKey(doc); }
+            catch (Exception ex)
+            {
+                StingLog.Warn($"BuildLevelMap key: {ex.Message} — map rebuilt, not cached.");
+                key = null;
+            }
+            if (key != null && _levelMap != null && _levelMapDocKey == key) return _levelMap;
 
             try
             {
-                var storeys = new List<StoreyDatum>();
-                foreach (Level lvl in new FilteredElementCollector(doc)
-                             .OfClass(typeof(Level)).Cast<Level>())
-                {
-                    if (lvl == null || string.IsNullOrWhiteSpace(lvl.Name)) continue;
-                    storeys.Add(new StoreyDatum
-                    {
-                        Name = lvl.Name,
-                        // Revit's internal unit is decimal FEET; the resolver reasons
-                        // in millimetres because its ground tolerance is a real
-                        // physical distance, not a unitless number.
-                        ElevationMm = UnitUtils.ConvertFromInternalUnits(
-                            lvl.Elevation, UnitTypeId.Millimeters),
-                    });
-                }
-
-                _levelMap = IsoLevelCode.BuildMap(storeys);
+                // DTW-129: ONE map — the one DrawingProducer numbers ISO sheets from: the
+                // elevation stack with the project's declared level codes laid over it
+                // (DTW-105). This built its own elevation-only map, so on a declared level
+                // the SHT_TAG_1 stamp and the sheet number named two different codes.
+                // DTW-146: a key miss means levels or spatial_codes.json may have changed;
+                // the registry caches the file per document without watching it, so reload
+                // it here or the new map is built from the old declared codes.
+                try { SpatialCodeRegistry.Reload(doc); }
+                catch (Exception ex) { StingLog.Warn($"BuildLevelMap: spatial codes reload: {ex.Message}"); }
+                var map = StingTools.Core.Drawing.DrawingProducer.BuildIsoLevelMap(doc);
+                if (map == null) return null;   // BuildIsoLevelMap logged why
+                _levelMap = map;
                 _levelMapDocKey = key;
                 return _levelMap;
             }
@@ -4597,6 +4706,46 @@ namespace StingTools.Core
                 StingLog.Warn($"BuildLevelMap: {ex.Message}");
                 return null;
             }
+        }
+
+        /// <summary>Last-seen spatial_codes.json timestamp per document, so an edit also
+        /// reloads SpatialCodeRegistry (which caches the file for the session).</summary>
+        private static string _levelCodesStampDocKey;
+        private static DateTime? _levelCodesStamp;
+
+        /// <summary>DTW-138 — the level-map cache key (LevelMapCacheKey).</summary>
+        private static string LevelMapKey(Document doc)
+        {
+            string docKey = doc.PathName + "|" + doc.GetHashCode();
+            var levels = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>()
+                .Select(l =>
+                {
+                    bool? storey = null;
+                    try
+                    {
+                        var p = l.get_Parameter(BuiltInParameter.LEVEL_IS_BUILDING_STORY);
+                        if (p != null && p.HasValue) storey = p.AsInteger() != 0;
+                    }
+                    catch (Exception ex) { StingLog.WarnRateLimited("LevelMapKeyStorey", $"Level storey flag: {ex.Message}"); }
+                    return (l.Id.Value, l.Name, l.Elevation, storey);
+                })
+                .ToList();
+
+            DateTime? codesUtc = null;
+            if (!string.IsNullOrEmpty(doc.PathName))
+            {
+                string path = ProjectFolderEngine.ResolveProjectOverridePath(doc, SpatialCodeRegistry.ProjectOverrideRelPath);
+                if (!string.IsNullOrEmpty(path) && System.IO.File.Exists(path))
+                    codesUtc = System.IO.File.GetLastWriteTimeUtc(path);
+            }
+            // The registry caches the file per document; a changed timestamp means its copy
+            // is stale too, or the rebuilt map would read the old codes.
+            if (_levelCodesStampDocKey == docKey && _levelCodesStamp != codesUtc)
+                SpatialCodeRegistry.Reload(doc);
+            _levelCodesStampDocKey = docKey;
+            _levelCodesStamp = codesUtc;
+
+            return StingTools.Core.Drawing.LevelMapCacheKey.Compose(docKey, levels, codesUtc);
         }
 
         /// <summary>Build human-readable sheet narrative for SHT_TAG_7.
@@ -4909,7 +5058,11 @@ namespace StingTools.Core
             catch (Exception ex) { StingLog.Warn($"MapZoneElement name on {el.Id}: {ex.Message}"); }
 
             written += WriteQuantity(el, zone.Area, sqFtToSqM, ParamRegistry.ROOM_AREA);
-            written += WriteQuantity(el, zone.Volume, cuFtToCuM, ParamRegistry.ROOM_VOLUME);
+            // ZONE_VOLUME (every version) rather than Zone.Volume (deprecated 2026, removed 2027).
+            double zoneVolumeFt3 = 0;
+            try { zoneVolumeFt3 = zone.get_Parameter(BuiltInParameter.ZONE_VOLUME)?.AsDouble() ?? 0; }
+            catch (Exception ex) { StingLog.Warn($"MapZoneElement volume on {el.Id}: {ex.Message}"); }
+            written += WriteQuantity(el, zoneVolumeFt3, cuFtToCuM, ParamRegistry.ROOM_VOLUME);
             return written;
         }
 
@@ -5070,8 +5223,12 @@ namespace StingTools.Core
                 // Panel-specific params
                 if (catUpper.Contains("EQUIPMENT"))
                 {
-                    written += MapBuiltIn(el, BuiltInParameter.RBS_ELEC_PANEL_TOTALLOAD_PARAM,
-                        ParamRegistry.ELC_PNL_LOAD);
+                    // kW = true power over the circuits the board feeds; the apparent-power
+                    // built-in (VA) used to land here as kVA under the kW name (ELEC-27).
+                    double? boardKw = StingTools.Core.Electrical.PanelConnectedLoad.BoardKw(el);
+                    if (boardKw.HasValue && ParameterHelpers.SetString(el, ParamRegistry.ELC_PNL_LOAD,
+                            StingTools.Core.Electrical.PanelConnectedLoadMath.KwText(boardKw.Value), overwrite: false))
+                        written++;
                     written += MapBuiltIn(el, BuiltInParameter.RBS_ELEC_PANEL_FEED_PARAM,
                         ParamRegistry.ELC_PNL_FED_FROM);
                     written += MapStringParam(el, "Mains", ParamRegistry.ELC_MAIN_BRK);
@@ -5210,16 +5367,18 @@ namespace StingTools.Core
                     ParamRegistry.KEYNOTE, el);
 
                 // Assembly Code (Uniformat)
-                written += MapBuiltIn(elType, BuiltInParameter.UNIFORMAT_CODE,
-                    ParamRegistry.UNIFORMAT, el);
+                // Renamed in Revit 2026 (UNIFORMAT_* → ASSEMBLY_*, OMNICLASS_* →
+                // CLASSIFICATION_*): resolved by name so one build serves both.
+                if (BipCompat.AssemblyCode is BuiltInParameter asmCode)
+                    written += MapBuiltIn(elType, asmCode, ParamRegistry.UNIFORMAT, el);
 
                 // Assembly Description
-                written += MapBuiltIn(elType, BuiltInParameter.UNIFORMAT_DESCRIPTION,
-                    ParamRegistry.UNIFORMAT_DESC, el);
+                if (BipCompat.AssemblyDescription is BuiltInParameter asmDesc)
+                    written += MapBuiltIn(elType, asmDesc, ParamRegistry.UNIFORMAT_DESC, el);
 
                 // OmniClass Title
-                written += MapBuiltIn(elType, BuiltInParameter.OMNICLASS_CODE,
-                    ParamRegistry.OMNICLASS, el);
+                if (BipCompat.ClassificationCode is BuiltInParameter clsCode)
+                    written += MapBuiltIn(elType, clsCode, ParamRegistry.OMNICLASS, el);
 
                 // Cost (if available)
                 written += MapBuiltIn(elType, BuiltInParameter.ALL_MODEL_COST,

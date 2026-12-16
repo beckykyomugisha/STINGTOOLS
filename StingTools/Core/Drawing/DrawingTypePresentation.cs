@@ -143,6 +143,22 @@ namespace StingTools.Core.Drawing
         }
 
         /// <summary>
+        /// DTW-8: forget cached "no such template" answers for a document,
+        /// keeping the positive ids (each is re-validated when hit).
+        /// </summary>
+        private static void DropNegativeViewTemplateEntries(Document doc)
+        {
+            string docKey = DocKey(doc);
+            lock (_viewTemplateCacheLock)
+            {
+                if (!_viewTemplateCache.TryGetValue(docKey, out var docMap)) return;
+                foreach (var name in docMap.Where(kv => kv.Value == ElementId.InvalidElementId)
+                                           .Select(kv => kv.Key).ToList())
+                    docMap.Remove(name);
+            }
+        }
+
+        /// <summary>
         /// C-2 / D-3: clear the cached <see cref="ViewStylePack"/> entries for a
         /// given document. Same triggers as
         /// <see cref="InvalidateViewTemplateCache"/>.
@@ -185,6 +201,11 @@ namespace StingTools.Core.Drawing
         public static void Prewarm(Document doc)
         {
             if (doc == null) return;
+            // DTW-8: a negative entry ("no template of that name") persisted for
+            // the life of the document, so a template created or loaded after
+            // the first miss was never found. A batch starts from the truth:
+            // drop the negatives (positives are re-validated on every hit).
+            DropNegativeViewTemplateEntries(doc);
             try
             {
                 var lib = DrawingTypeRegistry.GetLibrary(doc);
@@ -235,6 +256,33 @@ namespace StingTools.Core.Drawing
             /// instead. Default false preserves the single-view diagnostic.
             /// </summary>
             public bool SkipSymbolDriftCheck { get; set; }
+
+            /// <summary>
+            /// DTW-65: apply the type's <c>sectionMarker.farClipMm</c> to a section,
+            /// elevation or detail view. Off by default because most callers have
+            /// already chosen the depth: a section box from a production preset, or an
+            /// elevation preset's far clip, and re-applying a profile (Sync Styles,
+            /// heal) must not reset a depth someone adjusted. Set it where the view was
+            /// made with no depth of its own (the producer's default section box).
+            /// </summary>
+            public bool ApplyTypeFarClip { get; set; }
+
+            /// <summary>
+            /// DTW-196: the scale to keep instead of the type's — the scale production
+            /// fitted this view to its sheet slot (ProducedViewState). 0 = apply the type's.
+            /// A re-run reset an auto-fitted view to the type scale, and the view, already on
+            /// its sheet, was never fitted again.
+            /// </summary>
+            public int KeepScale { get; set; }
+
+            /// <summary>
+            /// DTW-196: report when the view's template is replaced. Set on a production
+            /// re-run, where the view's current template may be one someone chose; it is
+            /// still replaced by the type's (lock the view's style to keep a hand-picked
+            /// one), but no longer silently. Off for new views, whose template is Revit's
+            /// view-type default.
+            /// </summary>
+            public bool ReportTemplateReplacement { get; set; }
         }
 
         public sealed class ApplyResult
@@ -245,6 +293,9 @@ namespace StingTools.Core.Drawing
             public bool PackApplied        { get; set; }
             public bool CropApplied        { get; set; }
             public bool TokenProfileApplied { get; set; }   // Phase 135 — Step 7.5
+            /// <summary>Title-block cells actually changed by <see cref="ApplyToSheet"/>
+            /// (DTW-4) — lets a heal pass report sheets it really re-synced.</summary>
+            public int TitleBlockParamsWritten { get; set; }
             public AnnotationRunStats Annotation { get; set; }
 
             // Phase 137 — managed-template routing
@@ -307,6 +358,7 @@ namespace StingTools.Core.Drawing
             {
                 var effectiveTokens = tokens ?? DrawingTokenContext.BuildForExistingSheet(doc, sheet, dt);
                 var tbResult = TitleBlockParamApplier.Apply(doc, sheet, dt, effectiveTokens);
+                r.TitleBlockParamsWritten = tbResult.ParamsWritten;
                 r.Warnings.AddRange(tbResult.Warnings);
             }
             catch (Exception ex) { r.Warnings.Add($"ApplyToSheet TitleBlockParams: {ex.Message}"); }
@@ -416,6 +468,115 @@ namespace StingTools.Core.Drawing
             }
         }
 
+        /// <summary>
+        /// The scope box a view was produced for, when the caller did not pass one: the
+        /// box it is cropped to now, or — if that was lost — the box its context tag
+        /// names. Null for a view produced without a box (the profile's crop applies).
+        /// <paramref name="leaveCrop"/> is set when the tag names a box that no longer
+        /// exists and the view has none: re-cropping by the profile would then replace a
+        /// scope-box crop with something else, so the crop is left as it is.
+        /// </summary>
+        private static Element RecoverContextScopeBox(Document doc, View view, ApplyResult r, out bool leaveCrop)
+        {
+            leaveCrop = false;
+            string tagBox;
+            try { tagBox = ViewContextTag.ScopeBoxName(StingTools.Core.ParameterHelpers.GetString(view, ParamRegistry.STING_VIEW_CONTEXT_TAG)); }
+            catch (Exception ex) { StingTools.Core.StingLog.Warn($"Context tag of '{view?.Name}': {ex.Message}"); return null; }
+            if (string.IsNullOrEmpty(tagBox)) return null;
+
+            Element assigned = null;
+            try
+            {
+                var id = view.get_Parameter(BuiltInParameter.VIEWER_VOLUME_OF_INTEREST_CROP)?.AsElementId();
+                if (id != null && id != ElementId.InvalidElementId) assigned = doc.GetElement(id);
+            }
+            catch (Exception ex) { StingTools.Core.StingLog.Warn($"Scope box of '{view?.Name}': {ex.Message}"); }
+
+            Element named = null;
+            if (assigned == null)
+            {
+                try
+                {
+                    named = new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_VolumeOfInterest)
+                        .WhereElementIsNotElementType()
+                        .FirstOrDefault(e => string.Equals(e.Name, tagBox, StringComparison.OrdinalIgnoreCase));
+                }
+                catch (Exception ex) { StingTools.Core.StingLog.Warn($"Find scope box '{tagBox}': {ex.Message}"); }
+            }
+
+            switch (ViewContextTag.Decide(tagBox, assigned != null, named != null))
+            {
+                case CropRecovery.KeepAssigned:
+                    return assigned;
+                case CropRecovery.RestoreFromTag:
+                    r.Warnings.Add($"'{view.Name}' had lost its scope box; re-cropped to '{tagBox}', the box it was produced for.");
+                    return named;
+                case CropRecovery.LeaveAlone:
+                    leaveCrop = true;
+                    r.Warnings.Add($"'{view.Name}' was produced for scope box '{tagBox}', which is gone; its crop was left as it is.");
+                    return null;
+                default:
+                    return null;
+            }
+        }
+
+        /// <summary>
+        /// DTW-65: set a section / elevation / detail view's far clip to the type's
+        /// <c>sectionMarker.farClipMm</c>. Turns far clipping on ("clip without
+        /// line") when it is off, because the offset does nothing otherwise. A
+        /// template that controls far clipping makes the parameters read-only; that
+        /// is logged and left to the template. Returns true when the depth was set.
+        /// </summary>
+        public static bool ApplySectionMarkerFarClip(View view, DrawingType dt, ApplyResult r = null)
+        {
+            var spec = dt?.SectionMarker;
+            if (view == null || spec == null || string.IsNullOrWhiteSpace(spec.Family) || spec.FarClipMm <= 0) return false;
+            if (view.ViewType != ViewType.Section && view.ViewType != ViewType.Elevation && view.ViewType != ViewType.Detail)
+                return false;
+            try
+            {
+                var offset = view.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
+                if (offset == null || offset.IsReadOnly)
+                {
+                    StingTools.Core.StingLog.Info($"'{view.Name}': far clip is controlled elsewhere (template or view type); {dt.Id} farClipMm not applied.");
+                    return false;
+                }
+                var clipping = view.get_Parameter(BuiltInParameter.VIEWER_BOUND_FAR_CLIPPING);
+                if (clipping != null && !clipping.IsReadOnly && clipping.StorageType == StorageType.Integer && clipping.AsInteger() == 0)
+                    clipping.Set(2); // 0 no clip · 1 clip with line · 2 clip without line
+                bool ok = offset.Set(spec.FarClipMm / 304.8);
+                if (!ok) r?.Warnings.Add($"'{view.Name}': Revit refused far clip {spec.FarClipMm:0} mm.");
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                r?.Warnings.Add($"'{view.Name}': far clip {spec.FarClipMm:0} mm: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// DTW-62: the explicit template name for <paramref name="view"/>: the
+        /// <c>viewTemplateOverride</c> of the first production rule that makes this
+        /// kind of view, else the type's <c>viewTemplateName</c>.
+        /// </summary>
+        internal static string ExplicitTemplateNameFor(DrawingType dt, View view)
+        {
+            if (dt == null) return null;
+            if (dt.ProductionRules != null && view != null)
+            {
+                string kind = DrawingTemplateCatalogue.ViewKindOf(view.ViewType.ToString());
+                if (kind != null)
+                {
+                    var rule = dt.ProductionRules.FirstOrDefault(pr =>
+                        !string.IsNullOrWhiteSpace(pr?.ViewTemplateOverride)
+                        && string.Equals(DrawingTemplateCatalogue.ViewKindOf(pr.ViewType), kind, StringComparison.OrdinalIgnoreCase));
+                    if (rule != null) return rule.ViewTemplateOverride.Trim();
+                }
+            }
+            return dt.ViewTemplateName;
+        }
+
         public static ApplyResult Apply(Document doc, View view, DrawingType dt, ApplyOptions options)
         {
             var r = new ApplyResult();
@@ -433,6 +594,15 @@ namespace StingTools.Core.Drawing
                 return r;
             }
             DrawingTypeStamper.Stamp(view, dt.Id);
+
+            // DTW-196: the template the view had before this apply, so a replacement on a
+            // re-run is reported rather than silent.
+            ElementId priorTemplateId = ElementId.InvalidElementId;
+            if (options?.ReportTemplateReplacement == true)
+            {
+                try { priorTemplateId = view.ViewTemplateId ?? ElementId.InvalidElementId; }
+                catch (Exception ex) { StingLog.Warn($"Apply prior template of '{view.Name}': {ex.Message}"); }
+            }
 
             // Phase 183 — pack-fallback resolution. Resolve the bound pack
             // up-front so Scale / DetailLevel / ViewTemplate steps below can
@@ -470,7 +640,6 @@ namespace StingTools.Core.Drawing
             catch (Exception ex) { r.Warnings.Add($"ViewStylePack resolve: {ex.Message}"); }
             int effectiveScale = dt.Scale;
             string effectiveDetailLevel = dt.DetailLevel;
-            string effectiveTemplateName = dt.ViewTemplateName;
             bool scaleFromPack = false, detailFromPack = false;
             if (fallbackPack != null && !fallbackPack.IsManaged)
             {
@@ -479,8 +648,14 @@ namespace StingTools.Core.Drawing
                 { effectiveScale = packScale; scaleFromPack = true; }
                 if (string.IsNullOrWhiteSpace(effectiveDetailLevel) && !string.IsNullOrWhiteSpace(fallbackPack.DetailLevel))
                 { effectiveDetailLevel = fallbackPack.DetailLevel; detailFromPack = true; }
-                if (string.IsNullOrWhiteSpace(effectiveTemplateName) && !string.IsNullOrWhiteSpace(fallbackPack.ViewTemplate))
-                { effectiveTemplateName = fallbackPack.ViewTemplate; }
+            }
+            // DTW-196: a view production fitted to its slot keeps that scale on a re-run.
+            if (options != null && options.KeepScale > 0)
+            {
+                if (effectiveScale != options.KeepScale)
+                    StingLog.Info($"DrawingType '{dt.Id}': '{view.Name}' keeps its fitted scale 1:{options.KeepScale} (type 1:{effectiveScale}).");
+                effectiveScale = options.KeepScale;
+                scaleFromPack = false;
             }
 
             // Scale -------------------------------------------------------
@@ -529,35 +704,53 @@ namespace StingTools.Core.Drawing
             }
 
             // Template Priority (highest to lowest):
-            //   1. dt.ViewTemplateName — explicit user/corporate named template; applied if found.
-            //   2. Managed pack template (STING:{packId}:{ViewType}) — applied if dt.ViewTemplateName
-            //      is absent or not found in the project.
+            //   1. The explicit template for THIS view: the viewTemplateOverride of the
+            //      production rule that makes this kind of view, else dt.ViewTemplateName.
+            //   2. Managed pack template (STING:{packId}:{ViewType}) — applied when there is
+            //      no explicit template, it is not in the project, or it is for another
+            //      kind of view.
             // Rationale: named templates carry user customisations that should not be silently
             // discarded; managed templates are the fallback for new projects without existing templates.
+            //
+            // DTW-62: a mixed-kind type (spool plan + ISO, coordination plan + ISO +
+            // section, 3D axon + key plan) names one template, which fits only one of
+            // its views. Assigning it to the others threw, and every sheet reported a
+            // warning for what is the expected case. A template of another kind is now
+            // skipped with a log line and the pack's kind-appropriate template applies.
             //
             // C-1: cached lookup; FilteredElementCollector<View> only runs
             // on first miss per (docKey, templateName).
             bool explicitTemplateApplied = false;
-            if (!string.IsNullOrWhiteSpace(dt.ViewTemplateName))
+            string explicitTemplateName = ExplicitTemplateNameFor(dt, view);
+            if (!string.IsNullOrWhiteSpace(explicitTemplateName))
             {
                 try
                 {
-                    ElementId tplId = ResolveViewTemplate(doc, dt.ViewTemplateName);
+                    ElementId tplId = ResolveViewTemplate(doc, explicitTemplateName);
                     if (tplId != null && tplId != ElementId.InvalidElementId)
                     {
-                        view.ViewTemplateId = tplId;
-                        r.TemplateApplied = true;
-                        explicitTemplateApplied = true;
+                        if (view.IsValidViewTemplate(tplId))
+                        {
+                            view.ViewTemplateId = tplId;
+                            r.TemplateApplied = true;
+                            explicitTemplateApplied = true;
+                        }
+                        else
+                        {
+                            StingTools.Core.StingLog.Info(
+                                $"DrawingTypePresentation.Apply: '{explicitTemplateName}' ({dt.Id}) is not a {view.ViewType} template; " +
+                                $"'{view.Name}' takes the view style pack's template instead.");
+                        }
                     }
                     else
                     {
-                        StingTools.Core.StingLog.Warn($"DrawingTypePresentation.Apply: viewTemplateName '{dt.ViewTemplateName}' not found in project — falling back to managed pack template.");
-                        r.Warnings.Add($"View template '{dt.ViewTemplateName}' not found in project; falling back to managed pack template.");
+                        StingTools.Core.StingLog.Warn($"DrawingTypePresentation.Apply: viewTemplateName '{explicitTemplateName}' not found in project — falling back to managed pack template.");
+                        r.Warnings.Add($"View template '{explicitTemplateName}' not found in project; falling back to managed pack template.");
                     }
                 }
                 catch (Exception ex)
                 {
-                    StingTools.Core.StingLog.Warn($"DrawingTypePresentation.Apply: could not apply view template '{dt.ViewTemplateName}' — {ex.Message}");
+                    StingTools.Core.StingLog.Warn($"DrawingTypePresentation.Apply: could not apply view template '{explicitTemplateName}' — {ex.Message}");
                     r.Warnings.Add($"ViewTemplate: {ex.Message}");
                 }
             }
@@ -567,12 +760,27 @@ namespace StingTools.Core.Drawing
             {
                 try
                 {
-                    var cropWarns = DrawingCropApplier.Apply(doc, view, dt, options?.ContextScopeBox);
-                    r.Warnings.AddRange(cropWarns);
-                    r.CropApplied = true;
+                    // A caller that re-applies the profile (Sync Styles, Produce &
+                    // Export's style phase, a production re-run's refresh, drift heal)
+                    // has no production context. Without the box the view was produced
+                    // for, the profile's own crop kind ran and replaced it. Recover it
+                    // from the view (ViewContextTag.Decide).
+                    var contextBox = options?.ContextScopeBox;
+                    bool leaveCrop = false;
+                    if (contextBox == null) contextBox = RecoverContextScopeBox(doc, view, r, out leaveCrop);
+                    if (!leaveCrop)
+                    {
+                        var cropWarns = DrawingCropApplier.Apply(doc, view, dt, contextBox);
+                        r.Warnings.AddRange(cropWarns);
+                        r.CropApplied = true;
+                    }
                 }
                 catch (Exception ex) { r.Warnings.Add($"CropApplier: {ex.Message}"); }
             }
+
+            // Section-marker far clip (DTW-65, opt-in) ----------------
+            if (options?.ApplyTypeFarClip == true)
+                ApplySectionMarkerFarClip(view, dt, r);
 
             // View Style Pack (shared graphic overrides) ---------------
             // Phase 137 — managed packs route through ManagedTemplateSyncer
@@ -612,12 +820,41 @@ namespace StingTools.Core.Drawing
                             // dt.ViewTemplateName was resolved — explicit template wins (PACK-1).
                             if (!explicitTemplateApplied)
                             {
-                                try
+                                bool valid = true;
+                                try { valid = view.IsValidViewTemplate(templateId); }
+                                catch (Exception ex) { r.Warnings.Add($"Managed template validity check: {ex.Message}"); }
+                                if (!valid)
                                 {
-                                    view.ViewTemplateId = templateId;
-                                    r.TemplateApplied = true;
+                                    // DTW-176: e.g. a schedule template minted from a
+                                    // schedule of another category. Say so and style the
+                                    // view directly rather than throw on assignment.
+                                    r.Warnings.Add($"Managed template for pack '{resolvedPack.Id}' is not valid for "
+                                        + $"view '{view.Name}' ({view.ViewType}) — pack applied to the view directly.");
+                                    var directStats = ViewStylePackApplier.Apply(doc, view, resolvedPack,
+                                        DrawingPrintApplier.EffectiveLineWeightScale(resolvedPack, dt));
+                                    DrawingPrintApplier.ApplyHalftoneLinks(doc, view, dt, directStats);
+                                    r.Warnings.AddRange(directStats.Warnings);
                                 }
-                                catch (Exception ex) { r.Warnings.Add($"Assign managed template: {ex.Message}"); }
+                                else
+                                {
+                                    try
+                                    {
+                                        view.ViewTemplateId = templateId;
+                                        r.TemplateApplied = true;
+                                    }
+                                    catch (Exception ex) { r.Warnings.Add($"Assign managed template: {ex.Message}"); }
+                                }
+                            }
+
+                            // DTW-163: the template carries the pack's V/G and
+                            // filters and now controls them. What a template can
+                            // never carry — per-link element overrides — goes on
+                            // the view itself.
+                            if (resolvedPack.LinkOverrides != null)
+                            {
+                                var linkRes = new PackApplyResult();
+                                ViewStylePackApplier.ApplyLinkOverrides(doc, view, resolvedPack, linkRes);
+                                r.Warnings.AddRange(linkRes.Warnings);
                             }
                         }
                         else
@@ -648,6 +885,24 @@ namespace StingTools.Core.Drawing
             // stood here — the else branch of that very condition, so provably
             // unreachable. Its "pack not found" warning is already emitted
             // inside the if, where resolvedPack is actually tested.
+
+            // DTW-196: a re-run replacing the view's template says so.
+            if (options?.ReportTemplateReplacement == true && priorTemplateId != ElementId.InvalidElementId)
+            {
+                try
+                {
+                    var now = view.ViewTemplateId ?? ElementId.InvalidElementId;
+                    if (now != priorTemplateId)
+                    {
+                        var line = ProductionEdgeDecisions.TemplateReplacedLine(view.Name,
+                            (doc.GetElement(priorTemplateId) as View)?.Name,
+                            now == ElementId.InvalidElementId ? null : (doc.GetElement(now) as View)?.Name, dt.Id);
+                        r.Warnings.Add(line);
+                        StingLog.Info("DrawingTypePresentation: " + line);
+                    }
+                }
+                catch (Exception ex) { StingLog.Warn($"Apply template report for '{view.Name}': {ex.Message}"); }
+            }
 
             // Token Profile (Phase 135) — Step 7.5 -----------------------
             // Runs between the pack apply and the annotation pass so any

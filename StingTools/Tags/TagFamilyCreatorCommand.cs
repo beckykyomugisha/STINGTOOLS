@@ -358,10 +358,10 @@ namespace StingTools.Tags
         /// </summary>
         public static readonly (BuiltInCategory bic, string template, string display, string suffix)[] TieInPointFamilies =
         {
-            (BuiltInCategory.OST_PipeCurves,     "Pipe Tag.rft",                "Tie-In Point (Pipe)",            "Tie-In Point Tag (Pipe — Plumbing & Hydraulic)"),
-            (BuiltInCategory.OST_DuctCurves,     "Duct Tag.rft",                "Tie-In Point (Duct)",            "Tie-In Point Tag (Duct — HVAC)"),
+            (BuiltInCategory.OST_PipeCurves,     "Pipe Tag.rft",                "Tie-In Point (Pipe)",            "Tie-In Pipe"),
+            (BuiltInCategory.OST_DuctCurves,     "Duct Tag.rft",                "Tie-In Point (Duct)",            "Tie-In Duct"),
             (BuiltInCategory.OST_Conduit,        "Conduit Tag.rft",             "Tie-In Point (Conduit)",         "Tie-In Conduit"),
-            (BuiltInCategory.OST_CableTray,      "Cable Tray Tag.rft",          "Tie-In Point (Cable Tray)",      "Tie-In Point Tag (Cable Tray — Electrical)"),
+            (BuiltInCategory.OST_CableTray,      "Cable Tray Tag.rft",          "Tie-In Point (Cable Tray)",      "Tie-In Cable Tray"),
             (BuiltInCategory.OST_Sprinklers,     "Sprinkler Tag.rft",           "Tie-In Point (Fire Protection)", "Tie-In Fire Protection"),
             (BuiltInCategory.OST_GenericModel,    "Generic Tag.rft",             "Tie-In Point (Gas)",             "Tie-In Gas"),
             // Pipe system-specific tie-in variants (from MEP CSV #49, #50)
@@ -534,6 +534,10 @@ namespace StingTools.Tags
             { "Tie-In Gas",             "STING - Tie-In Point Tag (Gas — Medical / Industrial / Natural Gas)" },
             // STR CSV: "Brace / Truss" (with slashes + spaces) vs creator's flat "Brace Truss"
             { "Brace Truss",            "STING - Brace / Truss Tag" },
+            // TAGFAM-10: GEN / MEP CSVs declare these without a trailing " Tag" (the name
+            // already says "Tag"); the generic form built "… Tag Asset Tag".
+            { "Specialty Equipment Tag Asset",   "STING - Specialty Equipment Tag Asset" },
+            { "Specialty Equipment Tag General", "STING - Specialty Equipment Tag General" },
             // NOTE: Anti-Ligature is intentionally NOT mapped here. The HEALTH CSV
             // declares it once but binds 3 BICs (Doors / Lighting Fixtures /
             // Plumbing Fixtures); each .rfa must carry its own category binding so
@@ -541,6 +545,13 @@ namespace StingTools.Tags
             // "STING - Anti-Ligature (Door) Tag". Plan lookup via
             // CsvFamilyNameCandidates strips the parenthetical at resolve time.
         };
+
+        /// <summary>
+        /// TAGFAM-7: family names STING used to ship, mapped to their canonical names. The
+        /// one alias table; it lives in the Revit-free <see cref="TagFamilyNameAliases"/> so
+        /// PerFamilyTierMap and the gate tests read the same entries.
+        /// </summary>
+        public static IReadOnlyDictionary<string, string> LegacyFamilyNames => TagFamilyNameAliases.LegacyFamilyNames;
 
         /// <summary>
         /// Per-BuiltInCategory override for the family-name segment used by
@@ -602,14 +613,90 @@ namespace StingTools.Tags
             { BuiltInCategory.OST_Sheets, "Sheet Document" },
         };
 
-        /// <summary>Total tag family count including standard categories + all variant arrays.</summary>
-        public static int TotalFamilyCount =>
+        /// <summary>Families written into this class's own tables: standard categories + all variant arrays.</summary>
+        public static int BuiltInFamilyCount =>
             CategoryTemplateMap.Count +
             TieInPointFamilies.Length +
             DisciplineSheetFamilies.Length +
             StructuralVariantFamilies.Length +
             MepVariantFamilies.Length +
             HealthcareVariantFamilies.Length;
+
+        /// <summary>Every family Create Tag Families builds: the built-in tables plus the
+        /// families declared only in the tag config (<see cref="DeclaredOnlyFamilies"/>).</summary>
+        public static int TotalFamilyCount => BuiltInFamilyCount + DeclaredOnlyFamilies().Count;
+
+        private static List<TagDeclaration> _declaredOnly;
+        private static readonly object _declaredLock = new object();
+
+        /// <summary>
+        /// Families declared in STING_TAG_CONFIG_v5_0_*.csv ("TAG_FAMILY,…" rows or
+        /// "Tag Family #N:" blocks) that the built-in tables do not produce. Create Tag
+        /// Families builds these too, so adding a family is one config line.
+        ///
+        /// <para>Each carries its host category (the family is created in that tag
+        /// category), its label master (a non-universal one means the label is built by
+        /// hand and Propagate Universal leaves it alone), its discipline (for the tag
+        /// style defaults) and the parameters its label reads.</para>
+        /// </summary>
+        public static IReadOnlyList<TagDeclaration> DeclaredOnlyFamilies()
+        {
+            lock (_declaredLock)
+            {
+                if (_declaredOnly != null) return _declaredOnly;
+
+                var all = new List<TagDeclaration>();
+                string dataDir = StingToolsApp.DataPath;
+                if (string.IsNullOrEmpty(dataDir) || !Directory.Exists(dataDir))
+                {
+                    StingLog.Warn("TagFamilyConfig: data directory not found; no config-declared tag families");
+                }
+                else
+                {
+                    foreach (string path in Directory.GetFiles(dataDir, "STING_TAG_CONFIG_v5_0_*.csv"))
+                    {
+                        try { all.AddRange(TagConfigDeclarations.Parse(File.ReadLines(path))); }
+                        catch (Exception ex)
+                        {
+                            StingLog.Warn($"TagFamilyConfig: could not read {Path.GetFileName(path)}: {ex.Message}");
+                        }
+                    }
+                }
+
+                _declaredOnly = DeclaredTagFamilies.NotBuiltBy(all, BuiltInFamilyNames());
+                if (_declaredOnly.Count > 0)
+                    StingLog.Info($"TagFamilyConfig: {_declaredOnly.Count} tag family/families declared only in the " +
+                                  "tag config: " + string.Join(", ", _declaredOnly.Select(d => d.FamilyName)));
+                return _declaredOnly;
+            }
+        }
+
+        /// <summary>Re-read the tag config on next use, so an edited declaration is picked up without restarting Revit.</summary>
+        public static void ReloadDeclaredFamilies()
+        {
+            lock (_declaredLock) { _declaredOnly = null; }
+        }
+
+        /// <summary>
+        /// The built-in category a declared host category names ("Doors", or the
+        /// singular "Door"), for choosing its template. INVALID when this class does
+        /// not know the category; the template search then falls back to Generic Tag
+        /// and the family is moved to the declared category after creation.
+        /// </summary>
+        public static BuiltInCategory BuiltInCategoryForHost(string hostCategory)
+        {
+            string host = (hostCategory ?? "").Trim();
+            if (host.Length == 0) return BuiltInCategory.INVALID;
+            foreach (var kv in CategoryDisplayName)
+                if (string.Equals(kv.Value, host, StringComparison.OrdinalIgnoreCase)
+                    && CategoryTemplateMap.ContainsKey(kv.Key))
+                    return kv.Key;
+            foreach (var kv in CategoryCsvFamilyKey)
+                if (string.Equals(kv.Value, host, StringComparison.OrdinalIgnoreCase)
+                    && CategoryTemplateMap.ContainsKey(kv.Key))
+                    return kv.Key;
+            return BuiltInCategory.INVALID;
+        }
 
         /// <summary>
         /// Asserts that every key in <c>LABEL_DEFINITIONS.json</c> <c>category_labels</c>
@@ -626,7 +713,10 @@ namespace StingTools.Tags
             var creatorNames = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
             foreach (var kv in CategoryTemplateMap)
                 creatorNames.Add(GetFamilyName(kv.Key).Replace($"{FamilyPrefix} - ", "").Replace(" Tag", ""));
-            foreach (var v in TieInPointFamilies)          creatorNames.Add(v.suffix);
+            // TAGFAM-7: tie-in suffixes are short keys now; the label key is the declared name.
+            foreach (var v in TieInPointFamilies)
+                creatorNames.Add(VariantSuffixToCsvName.TryGetValue(v.suffix, out string tieInCsv)
+                    ? tieInCsv.Replace($"{FamilyPrefix} - ", "") : v.suffix);
             foreach (var v in DisciplineSheetFamilies)     creatorNames.Add(v.suffix);
             foreach (var v in StructuralVariantFamilies)   creatorNames.Add(v.suffix);
             foreach (var v in MepVariantFamilies)          creatorNames.Add(v.suffix);
@@ -747,30 +837,51 @@ namespace StingTools.Tags
         }
 
         /// <summary>
-        /// Style/appearance parameters — all 128 TAG_{size}{style}_{colour}_BOOL variants plus
-        /// box colour/visibility/style, leader colour, scale-tier-auto, and depth-tier cache.
-        /// Added to every tag family by Create/Migrate so the Tag Style Engine can switch
-        /// visible label rows and box/leader overrides per type.
+        /// Style/appearance parameters added to every NEW tag family by Create / declared
+        /// families / Migrate / Propagate / FamilyParamCreator: TAG_STYLE_CODE_TXT, the
+        /// style switches the catalogue opts in (<c>family_style_switches</c>, none by
+        /// default), then box colour/visibility/style, leader colour, scale-tier-auto and
+        /// the depth-tier cache.
+        /// TAGFAM-9: the 128 TAG_{size}{style}_{colour}_BOOL switches are no longer added
+        /// by default — no shipped family associated any of them with an element, and they
+        /// cost ~100 s a build. A family's style is its type plus TAG_STYLE_CODE_TXT.
         /// </summary>
         public static string[] StyleParams
         {
             get
             {
-                var list = new List<string>();
-                list.AddRange(ParamRegistry.AllTagStyleParams); // 128 variants
-                list.Add(ParamRegistry.TAG_BOX_COLOR_R);
-                list.Add(ParamRegistry.TAG_BOX_COLOR_G);
-                list.Add(ParamRegistry.TAG_BOX_COLOR_B);
-                list.Add(ParamRegistry.TAG_BOX_VISIBLE);
-                list.Add(ParamRegistry.TAG_BOX_STYLE);
-                list.Add(ParamRegistry.TAG_LEADER_COLOR_R);
-                list.Add(ParamRegistry.TAG_LEADER_COLOR_G);
-                list.Add(ParamRegistry.TAG_LEADER_COLOR_B);
-                list.Add(ParamRegistry.TAG_SCALE_TIER_AUTO);
-                list.Add(ParamRegistry.TAG_DEPTH_TIER);
-                return list.ToArray();
+                return TagStyleFamilyParams.Compose(
+                    TagStyleCatalogue.FamilyStyleSwitchParams,
+                    new[]
+                    {
+                        ParamRegistry.TAG_BOX_COLOR_R,
+                        ParamRegistry.TAG_BOX_COLOR_G,
+                        ParamRegistry.TAG_BOX_COLOR_B,
+                        ParamRegistry.TAG_BOX_VISIBLE,
+                        ParamRegistry.TAG_BOX_STYLE,
+                        ParamRegistry.TAG_LEADER_COLOR_R,
+                        ParamRegistry.TAG_LEADER_COLOR_G,
+                        ParamRegistry.TAG_LEADER_COLOR_B,
+                        ParamRegistry.TAG_SCALE_TIER_AUTO,
+                        ParamRegistry.TAG_DEPTH_TIER,
+                    }).ToArray();
             }
         }
+
+        /// <summary>
+        /// The explicit names a tag family must carry as TYPE parameters: the depth gates,
+        /// <see cref="StyleParams"/>, TAG_POS and the depth-tier cache. Build once per run and
+        /// pass to <see cref="IsTypeScopedParam"/>; the rule itself is
+        /// <see cref="TagFamilyParamScope.IsType"/>. Every path that adds parameters to a tag
+        /// family (Create / declared / tie-in, Migrate, Family Parameter Creator) uses it.
+        /// </summary>
+        public static HashSet<string> TypeScopedParamNames()
+            => TagFamilyParamScope.NameSet(VisibilityParams, StyleParams,
+                new[] { ParamRegistry.TAG_POS, ParamRegistry.TAG_DEPTH_TIER });
+
+        /// <summary>True when <paramref name="paramName"/> is added to a tag family as TYPE.</summary>
+        public static bool IsTypeScopedParam(string paramName, HashSet<string> typeScoped = null)
+            => TagFamilyParamScope.IsType(paramName, typeScoped ?? TypeScopedParamNames());
 
         /// <summary>
         /// Get all parameters that should be added to a tag family for a specific
@@ -834,6 +945,14 @@ namespace StingTools.Tags
         /// all variant arrays — sorted. The Drawing Type editor offers these, so a name
         /// picked there is one Create Tag Families actually produces.</summary>
         public static IReadOnlyList<string> AllFamilyNames()
+        {
+            var names = new SortedSet<string>(BuiltInFamilyNames(), StringComparer.OrdinalIgnoreCase);
+            foreach (var d in DeclaredOnlyFamilies()) names.Add(d.FamilyName);
+            return names.ToList();
+        }
+
+        /// <summary>The names in this class's own tables only - no config lookups.</summary>
+        public static IReadOnlyList<string> BuiltInFamilyNames()
         {
             var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var bic in CategoryTemplateMap.Keys) names.Add(GetFamilyName(bic));
@@ -1459,6 +1578,10 @@ namespace StingTools.Tags
                 return Result.Failed;
             }
 
+            // Re-read the tag config so a family declared since the last run is built.
+            TagFamilyConfig.ReloadDeclaredFamilies();
+            var declaredOnly = TagFamilyConfig.DeclaredOnlyFamilies();
+
             // ── Step 3: Check which STING tag families are already loaded ──
             var loadedFamilies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (Family fam in new FilteredElementCollector(doc)
@@ -1521,6 +1644,12 @@ namespace StingTools.Tags
                 if (loadedFamilies.Contains(famName))
                     alreadyLoaded++;
             }
+            // Also count families declared only in the tag config
+            foreach (var decl in declaredOnly)
+            {
+                if (loadedFamilies.Contains(decl.FamilyName))
+                    alreadyLoaded++;
+            }
 
             // Confirmation dialog
             int toCreate = total - alreadyLoaded;
@@ -1568,6 +1697,11 @@ namespace StingTools.Tags
                 if (File.Exists(Path.Combine(outputDirEarly, TagFamilyConfig.GetTieInFamilyFileName(hv.suffix))))
                     onDisk++;
             }
+            foreach (var decl in declaredOnly)
+            {
+                if (File.Exists(Path.Combine(outputDirEarly, DeclaredTagFamilies.FileName(decl.FamilyName))))
+                    onDisk++;
+            }
 
             TaskDialog confirm = new TaskDialog("Create Tag Families");
             confirm.MainInstruction = $"Create {toCreate} STING tag families?";
@@ -1585,11 +1719,18 @@ namespace StingTools.Tags
                       "  the .rfa, and label rows cannot be re-authored by this plugin. Any label\n" +
                       "  work done by hand in the Family Editor is lost and must be redone by hand.\n\n"
                     : "") +
-                "Each family is created from a Revit annotation template, loaded with STING\n" +
-                "shared parameters, and given the standard depth/style type variants.\n\n" +
-                "NEXT: run 'Propagate Universal' to clone the universal label onto every\n" +
-                "family, then 'Set depth' to choose the visible tier count. Label rows are\n" +
-                "NOT authored here — the Revit API cannot author label rows.";
+                "Each family is created from a Revit annotation template and loaded with\n" +
+                "STING shared parameters.\n\n" +
+                (declaredOnly.Count > 0
+                    ? $"{declaredOnly.Count} of them are declared in the tag config rather than built\n" +
+                      "in: " + string.Join(", ", declaredOnly.Select(d => d.FamilyName)) + ".\n" +
+                      "Each is created in its declared category. One with its own label also\n" +
+                      "gets its size types and a short parameter file for building the label.\n\n"
+                    : "") +
+                "NEXT: run 'Propagate Universal' to clone the universal label (and its type\n" +
+                "variants) onto every family, then 'Set depth' to choose the visible tier\n" +
+                "count. Label rows are NOT authored here — the Revit API cannot author\n" +
+                "label rows.";
             confirm.CommonButtons = TaskDialogCommonButtons.Ok | TaskDialogCommonButtons.Cancel;
 
             // P0 — re-creation is now OPT-IN.
@@ -1796,12 +1937,23 @@ namespace StingTools.Tags
             // ── Step 5b: Create tie-in point tag families ──
             report.AppendLine();
             report.AppendLine("── Tie-In Point Families ──");
+            // TAGFAM-7 / TAGFAM-10: rename a tie-in or healthcare-variant family this project
+            // holds under its old doubled-"Tag" name, so it is kept (with its placed tags)
+            // rather than loaded a second time. Runs before both steps.
+            var tieInRename = TagFamilyLegacyRename.Apply(doc, TagFamilyConfig.TieInPointFamilies
+                .Concat(TagFamilyConfig.HealthcareVariantFamilies)
+                .Select(t => Path.GetFileNameWithoutExtension(TagFamilyConfig.GetTieInFamilyFileName(t.suffix))));
+            foreach (var line in tieInRename.Lines()) report.AppendLine(line);
+            if (tieInRename.Renamed.Count > 0)
+                foreach (Family fam in new FilteredElementCollector(doc).OfClass(typeof(Family)).Cast<Family>())
+                    loadedFamilies.Add(fam.Name);
             foreach (var tiein in TagFamilyConfig.TieInPointFamilies)
             {
                 string famName = TagFamilyConfig.GetTieInFamilyName(tiein.suffix);
                 string fileName = TagFamilyConfig.GetTieInFamilyFileName(tiein.suffix);
 
-                if (loadedFamilies.Contains(famName))
+                if (loadedFamilies.Contains(famName)
+                    || loadedFamilies.Contains(Path.GetFileNameWithoutExtension(fileName)))
                 {
                     report.AppendLine($"  [SKIP] {tiein.display} — already loaded");
                     continue;
@@ -2415,6 +2567,89 @@ namespace StingTools.Tags
                 }
             }
 
+            // ── Step 5g: Families declared only in the tag config ──
+            // A TAG_FAMILY row (or "Tag Family #N:" block) is the whole request: name,
+            // host category, label master, discipline and label parameters. Nothing
+            // here is specific to one family.
+            var handBuilt = new List<(string family, string paramFile)>();
+            if (declaredOnly.Count > 0)
+            {
+                report.AppendLine();
+                report.AppendLine("── Declared in the tag config ──");
+            }
+            foreach (var decl in declaredOnly)
+            {
+                string famName = decl.FamilyName;
+                string fileName = DeclaredTagFamilies.FileName(famName);
+                string loadName = Path.GetFileNameWithoutExtension(fileName);
+                string rfaPath = Path.Combine(outputDir, fileName);
+
+                if (loadedFamilies.Contains(famName))
+                {
+                    report.AppendLine($"  [SKIP] {famName} — already loaded");
+                    continue;
+                }
+
+                if (File.Exists(rfaPath) && skipExistingOnDisk)
+                {
+                    // Built before, and very possibly given its label by hand since.
+                    // Load it; never rebuild it unasked.
+                    if (LoadFamilyIntoProject(doc, rfaPath, loadName))
+                    {
+                        report.AppendLine($"  [LOAD] {famName} — existing .rfa loaded, not rebuilt");
+                        loaded++;
+                    }
+                    else
+                    {
+                        report.AppendLine($"  [SKIP] {famName} — .rfa on disk could not be loaded");
+                        skippedOnDisk++;
+                    }
+                    continue;
+                }
+
+                string tpl = TagFamilyConfig.FindTemplate(templateDir,
+                    TagFamilyConfig.BuiltInCategoryForHost(decl.HostCategory));
+                if (string.IsNullOrEmpty(tpl))
+                {
+                    templateMissing++;
+                    failures.Add($"{famName}: template not found");
+                    report.AppendLine($"  [MISS] {famName} — no template found");
+                    continue;
+                }
+
+                try
+                {
+                    if (!BuildDeclaredFamily(app, decl, tpl, sharedParamFile, rfaPath, out string note))
+                    {
+                        failed++;
+                        failures.Add($"{famName}: {note}");
+                        report.AppendLine($"  [FAIL] {famName} — {note}");
+                        continue;
+                    }
+                    created++;
+
+                    if (!decl.Universal)
+                        handBuilt.Add((famName, WriteLabelParamFile(outputDir, decl, sharedParamFile)));
+
+                    if (LoadFamilyIntoProject(doc, rfaPath, loadName))
+                    {
+                        report.AppendLine($"  [OK]   {famName} — created and loaded ({note})");
+                        loaded++;
+                    }
+                    else
+                    {
+                        report.AppendLine($"  [PART] {famName} — created but load failed ({note})");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    failures.Add($"{famName}: {ex.Message}");
+                    report.AppendLine($"  [FAIL] {famName} — {ex.Message}");
+                    StingLog.Error($"Declared tag family creation failed for {famName}", ex);
+                }
+            }
+
             // ── Step 6: Report ──
             report.AppendLine();
             report.AppendLine(new string('-', 50));
@@ -2440,6 +2675,22 @@ namespace StingTools.Tags
                 report.AppendLine("Data/TagFamilies/ to skip creation next time.");
             }
 
+            if (handBuilt.Count > 0)
+            {
+                report.AppendLine();
+                report.AppendLine("WAITING FOR THEIR LABEL (built by hand, not by Propagate Universal):");
+                foreach (var hb in handBuilt)
+                {
+                    report.AppendLine($"  • {hb.family}");
+                    if (!string.IsNullOrEmpty(hb.paramFile))
+                        report.AppendLine($"      parameter file: {hb.paramFile}");
+                }
+                report.AppendLine("Open each in the Family Editor and build its label rows from");
+                report.AppendLine("docs/SPECIALIST_TAG_BUILD_SHEET.md. Set the parameter file above as");
+                report.AppendLine("the shared parameter file first: Edit Label then lists only the");
+                report.AppendLine("parameters that family needs. Category and size types are done.");
+            }
+
             TaskDialog td = new TaskDialog("Create Tag Families");
             td.MainInstruction = $"Created {created}, loaded {loaded} tag families";
             td.MainContent = report.ToString();
@@ -2453,6 +2704,165 @@ namespace StingTools.Tags
                 $"skipped={alreadyLoaded}, missing={templateMissing}, failed={failed}");
 
             return Result.Succeeded;
+        }
+
+        /// <summary>
+        /// Build one family declared in the tag config and save it to
+        /// <paramref name="rfaPath"/>. Returns false, with the reason in
+        /// <paramref name="note"/>, when it cannot be built correctly - in which case
+        /// nothing is saved.
+        ///
+        /// <para>The family is put in its DECLARED category, not the template's. Most
+        /// tag templates are not installed (a stock Revit 2025 ships ten), so a
+        /// template search usually ends on Generic Tag, and a family left there
+        /// would never be offered for the category it was made for. Propagate
+        /// Universal corrects that for universal families, but it never touches a
+        /// family with its own label - so for those, birth is the only time the
+        /// category is set. A host category with no tag category in Revit fails the
+        /// family rather than saving it in the wrong one.</para>
+        ///
+        /// <para>A family with its own label also gets its size types, from the tag
+        /// style catalogue: the discipline's default style at each ISO 3098 size
+        /// (2.5 and 3.5 mm), with a family Yes/No per size (TXT_2_5, TXT_3_5) ticked
+        /// on the matching type for the person building the label to wire each label
+        /// copy's visibility to. A universal family gets its types from Propagate
+        /// Universal instead, with the label.</para>
+        /// </summary>
+        private bool BuildDeclaredFamily(Autodesk.Revit.ApplicationServices.Application app,
+            TagDeclaration decl, string templatePath, string sharedParamFile, string rfaPath,
+            out string note)
+        {
+            note = null;
+            Document famDoc = app.NewFamilyDocument(templatePath);
+            if (famDoc == null) { note = "NewFamilyDocument returned null"; return false; }
+
+            bool saved = false;
+            try
+            {
+                Category tagCat = TagCategoryResolver.FindTagCategory(famDoc, decl.HostCategory);
+                if (tagCat == null)
+                {
+                    note = $"Revit has no tag category for the declared host category '{decl.HostCategory}'. " +
+                           "Correct the category in the tag config, or remove the declaration.";
+                    return false;
+                }
+
+                using (var tx = new Transaction(famDoc, "STING Set Tag Family Category"))
+                {
+                    tx.Start();
+                    if (famDoc.OwnerFamily.FamilyCategory == null ||
+                        famDoc.OwnerFamily.FamilyCategory.Id != tagCat.Id)
+                        famDoc.OwnerFamily.FamilyCategory = tagCat;
+                    tx.Commit();
+                }
+
+                var familyParams = TagFamilyConfig.GetAllFamilyParams(decl.HostCategory, decl.FamilyName);
+                bool paramsAdded = AddSharedParameters(famDoc, sharedParamFile, app, familyParams);
+
+                int types = decl.Universal ? 0 : CreateHandBuiltLabelTypes(famDoc, decl);
+
+                famDoc.SaveAs(rfaPath, new SaveAsOptions { OverwriteExistingFile = true });
+                saved = true;
+
+                note = $"{tagCat.Name}"
+                     + (paramsAdded ? ", with params" : ", no params (manual add needed)")
+                     + (decl.Universal ? "" : $", {types} size type(s), label to build by hand");
+                return true;
+            }
+            finally
+            {
+                famDoc.Close(false);
+                if (saved) Commands.TagStudio.RevitBackupSweeper.Sweep(rfaPath, "CreateTagFamilies");
+            }
+        }
+
+        /// <summary>
+        /// The size types for a family whose label is built by hand. Returns the
+        /// number of types created. See <see cref="BuildDeclaredFamily"/>.
+        /// </summary>
+        private static int CreateHandBuiltLabelTypes(Document famDoc, TagDeclaration decl)
+        {
+            var fm = famDoc.FamilyManager;
+            var style = TagStyleCatalogue.GetDisciplineDefault(decl.Discipline ?? "");
+            var variants = Core.Drawing.IsoTagText.IsoMatrixSizes
+                .Select(size => { var v = style.ToVariantSpec(); v.Size = size; return v; })
+                .ToList();
+
+            int created = 0;
+            using (var tx = new Transaction(famDoc, "STING Hand-built Label Types"))
+            {
+                tx.Start();
+
+                var switches = new Dictionary<string, FamilyParameter>(StringComparer.OrdinalIgnoreCase);
+                foreach (var v in variants)
+                {
+                    string name = DeclaredTagFamilies.LabelSizeSwitchName(v.Size);
+                    if (name == null || switches.ContainsKey(name)) continue;
+                    FamilyParameter fp = fm.get_Parameter(name);
+                    if (fp == null)
+                    {
+                        try { fp = fm.AddParameter(name, GroupTypeId.Graphics, SpecTypeId.Boolean.YesNo, false); }
+                        catch (Exception ex) { StingLog.Warn($"{decl.FamilyName}: add {name}: {ex.Message}"); }
+                    }
+                    if (fp != null) switches[name] = fp;
+                }
+
+                created = TagTypeVariantWriter.CreateStandardVariants(
+                    fm, variants, TagTypeVariantWriter.BuildArrowheadLookup(famDoc));
+
+                foreach (var v in variants)
+                {
+                    FamilyType type = null;
+                    foreach (FamilyType ft in fm.Types)
+                        if (string.Equals(ft.Name, v.CanonicalTypeName, StringComparison.OrdinalIgnoreCase))
+                        { type = ft; break; }
+                    if (type == null) continue;
+
+                    fm.CurrentType = type;
+                    string on = DeclaredTagFamilies.LabelSizeSwitchName(v.Size);
+                    foreach (var sw in switches)
+                    {
+                        try { fm.Set(sw.Value, string.Equals(sw.Key, on, StringComparison.OrdinalIgnoreCase) ? 1 : 0); }
+                        catch (Exception ex) { StingLog.Warn($"{decl.FamilyName}: set {sw.Key} on {type.Name}: {ex.Message}"); }
+                    }
+                }
+
+                tx.Commit();
+            }
+            return created;
+        }
+
+        /// <summary>
+        /// Write a shared-parameter file holding only the parameters a hand-built
+        /// label reads, to &lt;output&gt;\_build\&lt;family&gt;.params.txt (outside the
+        /// flat folder the loaders read). Returns the path, or null when the family
+        /// declares none or the file cannot be written - the family itself is fine
+        /// either way; this only shortens the Edit Label parameter list.
+        /// </summary>
+        private static string WriteLabelParamFile(string outputDir, TagDeclaration decl, string sharedParamFile)
+        {
+            if (decl.Params == null || decl.Params.Count == 0) return null;
+            try
+            {
+                var subset = SharedParamSubset.Build(File.ReadLines(sharedParamFile), decl.Params);
+                if (subset.Missing.Count > 0)
+                    StingLog.Warn($"{decl.FamilyName}: declared label parameter(s) not in " +
+                                  $"{Path.GetFileName(sharedParamFile)}: {string.Join(", ", subset.Missing)}");
+
+                string dir = Path.Combine(outputDir, "_build");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, Path.GetFileNameWithoutExtension(
+                    DeclaredTagFamilies.FileName(decl.FamilyName)) + ".params.txt");
+                // Revit rejects a UTF-16 or CRLF shared-parameter file: UTF-8, no BOM, LF.
+                File.WriteAllText(path, string.Join("\n", subset.Lines) + "\n",
+                                  new UTF8Encoding(false));
+                return path;
+            }
+            catch (Exception ex)
+            {
+                StingLog.Warn($"{decl.FamilyName}: could not write its label parameter file: {ex.Message}");
+                return null;
+            }
         }
 
         /// <summary>
@@ -2482,15 +2892,11 @@ namespace StingTools.Tags
                     return false;
                 }
 
-                // Log group count for diagnostics
-                int groupCount = 0;
-                int defCount = 0;
-                foreach (DefinitionGroup grp in defFile.Groups)
-                {
-                    groupCount++;
-                    foreach (Definition d in grp.Definitions)
-                        defCount++;
-                }
+                // TAGFAM-6: walk the file ONCE. The lookup below used to re-walk every
+                // group and definition through the API for each of ~199 parameters
+                // (~650k reads against the 3,300-definition file), on top of a separate
+                // counting pass. First match by exact name wins, as before.
+                var defsByName = SharedParamDefinitionIndex.Build(defFile, out int groupCount, out int defCount);
                 StingLog.Info($"Shared parameter file opened: {groupCount} groups, {defCount} definitions");
 
                 FamilyManager famMan = famDoc.FamilyManager;
@@ -2511,15 +2917,22 @@ namespace StingTools.Tags
                     // once, then pre-skip any GUID/name/type conflict so a stale
                     // TEXT vs YESNO gate never reaches the unrecoverable Error modal.
                     var idx = TagParamInjector.BuildIndex(famDoc);
+                    // TAGFAM-9: the type-level machinery (variant writer, Set Depth, Tag
+                    // Style Engine) writes to TYPES, so style / depth / box / leader params
+                    // are added as TYPE — the same rule Migrate and Family Parameter Creator
+                    // use. Everything else stays INSTANCE. This used to pass true for every
+                    // parameter, leaving TAG_STYLE_CODE_TXT no per-type value to hold.
+                    var typeScoped = TagFamilyConfig.TypeScopedParamNames();
                     foreach (string paramName in paramsToAdd)
                     {
-                        ExternalDefinition extDef = FindSharedDefinition(defFile, paramName);
+                        ExternalDefinition extDef = SharedParamDefinitionIndex.Find(defsByName, paramName);
                         if (extDef == null)
                         {
                             StingLog.Warn($"Shared parameter '{paramName}' not found in file");
                             continue;
                         }
-                        switch (TagParamInjector.EnsureFamilyParam(famMan, extDef, idx, GroupTypeId.General, true))
+                        bool isInstance = !TagFamilyConfig.IsTypeScopedParam(paramName, typeScoped);
+                        switch (TagParamInjector.EnsureFamilyParam(famMan, extDef, idx, GroupTypeId.General, isInstance))
                         {
                             case TagParamInjector.InjectResult.Added: added++; break;
                             case TagParamInjector.InjectResult.SkippedExists: skippedExists++; break;
@@ -2695,20 +3108,6 @@ namespace StingTools.Tags
                 StingLog.Warn($"VerifyFamilyHasParams failed for {rfaPath}: {ex.Message}");
                 return false;
             }
-        }
-
-        /// <summary>Search all groups in the shared parameter file for a definition by name.</summary>
-        private ExternalDefinition FindSharedDefinition(DefinitionFile defFile, string paramName)
-        {
-            foreach (DefinitionGroup group in defFile.Groups)
-            {
-                foreach (Definition def in group.Definitions)
-                {
-                    if (def.Name == paramName && def is ExternalDefinition extDef)
-                        return extDef;
-                }
-            }
-            return null;
         }
 
         /// <summary>
@@ -2931,17 +3330,22 @@ namespace StingTools.Tags
                 // is precisely the instruction that trains a user to re-author the
                 // library per project, and on a machine whose families live in the
                 // shared root it was simply wrong. Say where we looked instead.
-                TaskDialog.Show("Load Tag Families",
+                PresetDialog.Show("Load Tag Families",
                     "No STING tag family .rfa files were found.\n\n"
                   + "Roots searched, in order:\n" + string.Join("\n", perRoot) + "\n\n"
                   + "If the firm library is elsewhere, point STING_CONTENT_LIB at it, or set\n"
                   + "\"content_root\" in %APPDATA%\\STING\\sting_content.json.\n\n"
                   + "Only run 'Create Tag Families' if this machine genuinely has no library —\n"
-                  + "it mints families that still need their label rows authored by hand.");
+                  + "it mints families that still need their label rows authored by hand.", ref message);
                 return Result.Failed;
             }
 
             StingLog.Info($"LoadTagFamilies: {rfaFiles.Length} family/families across {roots.Count} root(s).");
+
+            // TAGFAM-7: a family this project loaded under a name STING no longer ships is
+            // renamed in place to the library's name first, so its placed tags are kept and
+            // the load below updates it instead of adding a second family beside it.
+            var legacyRename = TagFamilyLegacyRename.Apply(doc, byName.Keys);
 
             // Check which are already loaded
             var loadedFamilies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2956,6 +3360,12 @@ namespace StingTools.Tags
             int failed = 0;
             int repaired = 0;
             var report = new StringBuilder();
+            if (legacyRename.Any)
+            {
+                report.AppendLine("Families renamed from a name STING no longer ships:");
+                foreach (var line in legacyRename.Lines()) report.AppendLine(line);
+                report.AppendLine();
+            }
 
             var toLoad = new List<string>();
             var inProject = new List<string>();
@@ -2968,8 +3378,12 @@ namespace StingTools.Tags
             // A family already in the project was skipped outright, so a corrected
             // library never reached a project that had loaded the old one. Offer to
             // update them; project tag styles are kept (TagFamilyUpdateOptions).
+            // Inside a workflow preset there is nobody to ask: load the missing families
+            // and keep the ones already in the project (the dialog's safe default, "No").
             bool update = false;
-            if (inProject.Count > 0)
+            if (inProject.Count > 0 && PresetDialog.Quiet)
+                StingLog.Info($"LoadTagFamilies (preset): {inProject.Count} already in the project kept, not updated.");
+            else if (inProject.Count > 0)
             {
                 var ask = new TaskDialog("Load Tag Families")
                 {
@@ -3130,15 +3544,24 @@ namespace StingTools.Tags
                     "or were changed outside Promote Library; they were used anyway. Show details, then run " +
                     "Promote Library to bring the share in line.\n" : "") +
                 $"Not loaded: {failed}" +
+                (legacyRename.Renamed.Count > 0 ? $"\nRenamed to the current library name: {legacyRename.Renamed.Count} (placed tags kept)" : "") +
+                (legacyRename.BothPresent.Count > 0 ? $"\nOld and current name both in the project: {legacyRename.BothPresent.Count} (left unchanged, see details)" : "") +
+                (legacyRename.Failed.Count > 0 ? $"\nCould not rename: {legacyRename.Failed.Count} (see details)" : "") +
                 (repaired > 0 ? "\n\nRepaired families had parameters stored as Text that this project holds " +
                     "as numbers, lengths or yes/no, so Revit refused them. Where a family parameter held it, the label now reads " +
                     "the Text display mirror; where only a label read it, that field was removed from " +
                     "the label. 'Show details' lists each one. The files in the tag library are unchanged." : "");
             if (report.Length > 0) td.ExpandedContent = report.ToString();
-            td.Show();
+            if (PresetDialog.Quiet)
+            {
+                StingLog.Info($"LoadTagFamilies: {td.MainInstruction}\n{td.MainContent}\n{report}");
+                message = $"{td.MainInstruction}; {skipped} already loaded and kept (details in the STING log).";
+            }
+            else td.Show();
 
             StingLog.Info($"LoadTagFamilies: loaded={loaded}, updated={updated}/{toUpdate.Count}, repaired={repaired}, " +
-                          $"skipped={skipped}, failed={failed}");
+                          $"skipped={skipped}, failed={failed}, legacyRenamed={legacyRename.Renamed.Count}, " +
+                          $"legacyBothPresent={legacyRename.BothPresent.Count}, legacyRenameFailed={legacyRename.Failed.Count}");
             return Result.Succeeded;
         }
     }

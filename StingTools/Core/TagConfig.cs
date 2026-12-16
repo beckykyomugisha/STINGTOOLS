@@ -105,6 +105,29 @@ namespace StingTools.Core
             return DisciplineProfiles.TryGetValue(disc, out var profile) ? profile : null;
         }
 
+        /// <summary>
+        /// TAGACC-25: the keys in the project's DISCIPLINE_PROFILES that are not applied —
+        /// retired settings (with their project-wide replacement) and unknown keys. Captured
+        /// from the raw config at load so the Discipline Profiles report can show them; the
+        /// deserialiser alone would drop them without a trace.
+        /// </summary>
+        public static List<DisciplineProfileKeyFinding> DisciplineProfileKeyFindings { get; internal set; }
+            = new List<DisciplineProfileKeyFinding>();
+
+        /// <summary>
+        /// TAGACC-25: the collision mode that applies to an element of discipline
+        /// <paramref name="disc"/>. Precedence: the explicit choice the user made in a dialog
+        /// &gt; DISCIPLINE_PROFILES[DISC].CollisionMode &gt; the project-wide
+        /// DEFAULT_COLLISION_MODE (<see cref="DefaultCollisionMode"/>) &gt; AutoIncrement.
+        /// Pass null for <paramref name="explicitChoice"/> only when no dialog asked the user.
+        /// </summary>
+        public static TagCollisionMode ResolveCollisionMode(TagCollisionMode? explicitChoice, string disc)
+            => DisciplineProfileKeys.ResolvePrecedence(
+                explicitChoice,
+                GetDisciplineProfile(disc)?.CollisionMode,
+                DefaultCollisionMode,
+                TagCollisionMode.AutoIncrement);
+
         // ------------------------------------------------------------------
         // Tag-formula gate emission (Inconsistent-Units fix)
         // ------------------------------------------------------------------
@@ -237,10 +260,13 @@ namespace StingTools.Core
         public static double ProximityRadiusFt { get; internal set; } = 10.0;
 
         /// <summary>
-        /// Default collision mode for bulk commands that don't show an explicit user dialog
-        /// (TagAndCombine, StingAutoTagger). Loaded from project_config.json
+        /// Project-wide default collision mode for bulk commands that don't show an explicit
+        /// user dialog (TagAndCombine). Loaded from project_config.json
         /// <c>DEFAULT_COLLISION_MODE</c>: "skip" | "overwrite" | "increment" (default).
-        /// AutoTagCommand always shows its own dialog and ignores this setting.
+        /// Read it through <see cref="ResolveCollisionMode"/>, not directly — a
+        /// DISCIPLINE_PROFILES entry can override it per discipline (TAGACC-25).
+        /// AutoTagCommand always shows its own dialog and ignores this setting; the
+        /// StingAutoTagger updater always uses AutoIncrement.
         /// </summary>
         public static TagCollisionMode DefaultCollisionMode { get; internal set; } = TagCollisionMode.AutoIncrement;
 
@@ -734,6 +760,42 @@ namespace StingTools.Core
             return map;
         }
 
+        /// <summary>
+        /// The project's own <c>project_config.json</c>: beside the model, else the project
+        /// overlay at <c>_BIM_COORD/project_config.json</c> (consolidated or legacy sibling).
+        /// See <see cref="ProjectConfigLocator"/>. A shadowed overlay whose content differs
+        /// is logged, because it means a deployed owner pack is not the config in force.
+        /// </summary>
+        internal static ProjectConfigLocator.Choice LocateProjectConfig(Document doc)
+        {
+            string beside = null, overlay = null;
+            try
+            {
+                if (doc != null && !doc.IsFamilyDocument && !string.IsNullOrEmpty(doc.PathName))
+                {
+                    string dir = Path.GetDirectoryName(doc.PathName);
+                    if (!string.IsNullOrEmpty(dir)) beside = Path.Combine(dir, ProjectConfigLocator.FileName);
+                    overlay = ProjectFolderEngine.ResolveProjectOverridePath(doc, ProjectConfigLocator.OverlayRelativePath);
+                }
+            }
+            catch (Exception ex) { StingLog.Warn($"LocateProjectConfig: {ex.Message}"); }
+
+            var choice = ProjectConfigLocator.Choose(beside, overlay, File.Exists);
+            if (choice.Shadowed != null)
+            {
+                bool differs = true;
+                try { differs = File.ReadAllText(choice.Path) != File.ReadAllText(choice.Shadowed); }
+                catch (Exception ex) { StingLog.Warn($"LocateProjectConfig compare: {ex.Message}"); }
+                if (differs)
+                    StingLog.Warn($"project_config.json beside the model ({choice.Path}) shadows the project " +
+                                  $"overlay ({choice.Shadowed}), and the two differ. The overlay is NOT in force. " +
+                                  "If the overlay is the owner pack, delete or update the copy beside the model.");
+                else
+                    choice.Shadowed = null;   // identical: nothing is lost by loading either
+            }
+            return choice;
+        }
+
         /// <summary>Load from a JSON config file, falling back to defaults.</summary>
         public static void LoadFromFile(string path)
         {
@@ -753,43 +815,21 @@ namespace StingTools.Core
                     return;
                 }
 
-                // Validate config keys — warn on unknown keys to catch typos
-                var knownKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                {
-                    "DISC_MAP","SYS_MAP","PROD_MAP","FUNC_MAP","LOC_CODES","ZONE_CODES","TAG_FORMAT",
-                    "TAG_PREFIX","TAG_SUFFIX","CATEGORY_SKIP","CATEGORY_FORCE_SYS","SEQ_SCHEME",
-                    "SEQ_INCLUDE_ZONE","SEQ_INCLUDE_LOC","SEQ_LEVEL_RESET","STATUS_DEFAULT","REV_DEFAULT",
-                    "RENUMBER_ON_OVERWRITE","RETAG_MOVED_ELEMENTS","SEQ_LOCK_MODE",
-                    "VALIDATE_STRICT_MODE","LOC_PATTERNS","ZONE_PATTERNS","COMPLIANCE_GATE_PCT","TAG1_ONLY",
-                    "SEPARATOR_HISTORY","AUTO_RUN_WORKFLOW_ON_OPEN","ACTIVE_PRESET",
-                    "CATEGORY_TOKEN_OVERRIDES","tag3DFamilyPath",
-                    "AUTO_TAGGER_ENABLED","AUTO_TAGGER_VISUAL","AUTO_TAGGER_STALE_MARKER",
-                    "CUSTOM_VALID_DISC","CUSTOM_VALID_SYS","CUSTOM_VALID_FUNC",
-                    "CUSTOM_VALID_LOC","CUSTOM_VALID_ZONE",
-                    "PROXIMITY_RADIUS_FT","RESOLVE_BATCH_SIZE","STALE_WARNING_THRESHOLD",
-                    "AUTO_CREATE_CDE_FOLDERS","LIVE_CLASH_TRIGGERS_ENABLED","CDE_FIRST_LAYOUT",
-                    "COBIE_STREAM_BATCH_SIZE","PERF_TRACKING_ENABLED",
-                    "COST_RATES_FILE","SHEET_NAMING_STRICT_MODE",
-                    "COST_PRELIMINARIES_PCT","COST_CONTINGENCY_PCT","COST_OVERHEAD_PROFIT_PCT",
-                    "TRADE_DURATION_OVERRIDES","SEQ_RANGE_ALLOCATION",
-                    "CDE_SHARED_MIN_COMPLIANCE","CDE_PUBLISHED_MIN_COMPLIANCE",
-                    "DD_SCHEDULE","DD_REQUIREMENTS",
-                    "TITLE_BLOCK_FAMILY","SHEET_MARGINS",
-                    "DISCIPLINE_PROFILES","FORMULA_CACHE_TTL_MINUTES","GRID_CACHE_TTL_MINUTES",
-                    "SLA_THRESHOLDS","AUTO_SAVE_WARNING_BASELINE","AUTO_SAVE_BASELINE_ON_REVISION",
-                    "DISCIPLINE_LEADS","WARNING_SUPPRESS_PATTERNS","AUTO_TAGGER_DISC_FILTER",
-                    "USER_ROLE","PROJECT_TYPE","LAST_WORKFLOW_NAME",
-                    "EXCEL_IMPORT_BATCH_SIZE",
-                    "AUTO_CORRECT_STATUS_FROM_PHASE","LEADER_CLEARANCE_MARGIN_FT"
-                };
-                var unknownKeys = data.Keys.Where(k => !knownKeys.Contains(k)).ToList();
+                // Validate config keys — warn on unknown keys to catch typos. TAGACC-26: the
+                // known set lives in ProjectConfigKeys (gated against the code), and keys that
+                // are documented but applied by nothing get their own warning. Reads are
+                // case-sensitive, so the check is too: "seq_scheme" is not SEQ_SCHEME.
+                var unknownKeys = data.Keys
+                    .Where(k => ProjectConfigKeys.Classify(k) == ProjectConfigKeys.KeyStatus.Unknown).ToList();
                 if (unknownKeys.Count > 0)
                 {
                     string unknownList = string.Join(", ", unknownKeys.Take(5));
                     StingLog.Warn($"TagConfig: unknown config key(s) in project_config.json: {unknownList}" +
                         (unknownKeys.Count > 5 ? $" (+{unknownKeys.Count - 5} more)" : "") +
-                        " — check for typos");
+                        " — check for typos (names are case-sensitive)");
                 }
+                foreach (var k in data.Keys.Where(k => ProjectConfigKeys.Classify(k) == ProjectConfigKeys.KeyStatus.NotApplied))
+                    StingLog.Warn($"TagConfig: {k} in project_config.json has no effect — {ProjectConfigKeys.NotApplied[k]} (TAGACC-26).");
 
                 DiscMap = TryDeserialize<Dictionary<string, string>>(data, "DISC_MAP") ?? DefaultDiscMap();
                 SysMap = TryDeserialize<Dictionary<string, List<string>>>(data, "SYS_MAP") ?? DefaultSysMap();
@@ -813,14 +853,14 @@ namespace StingTools.Core
                             int? pad = null;
                             string[] segs = null;
 
-                            if (fmt.TryGetValue("separator", out object sepVal) && sepVal is string s)
+                            if (fmt.TryGetValue(StingTools.Tags.TagFormatConfig.SeparatorKey, out object sepVal) && sepVal is string s)
                                 sep = s;
-                            if (fmt.TryGetValue("num_pad", out object padVal))
+                            if (fmt.TryGetValue(StingTools.Tags.TagFormatConfig.NumPadKey, out object padVal))
                             {
                                 if (padVal is long lv) pad = (int)lv;
                                 else if (int.TryParse(padVal?.ToString(), out int iv)) pad = iv;
                             }
-                            if (fmt.TryGetValue("segment_order", out object segVal))
+                            if (fmt.TryGetValue(StingTools.Tags.TagFormatConfig.SegmentOrderKey, out object segVal))
                             {
                                 var parsed = JsonConvert.DeserializeObject<string[]>(
                                     JsonConvert.SerializeObject(segVal));
@@ -829,6 +869,13 @@ namespace StingTools.Core
                             }
 
                             ParamRegistry.ApplyTagFormatOverrides(sep, pad, segs);
+
+                            // TAGACC-23: a format saved by the old Tag Format command used names
+                            // nothing reads. Say so rather than apply it silently or forget it.
+                            if (StingTools.Tags.TagFormatConfig.IsLegacyUnreadSection(
+                                    Newtonsoft.Json.Linq.JObject.FromObject(fmt)))
+                                StingLog.Warn("TAG_FORMAT in " + path + " uses NumPad/SegmentOrder/Separator, " +
+                                    "which were never applied (TAGACC-23). Re-save it with Tag Format to use it.");
                         }
                     }
                     catch (Exception ex)
@@ -948,6 +995,25 @@ namespace StingTools.Core
 
                 // Per-discipline tagging profiles
                 DisciplineProfiles = new Dictionary<string, DisciplineProfile>(StringComparer.OrdinalIgnoreCase);
+                DisciplineProfileKeyFindings = new List<DisciplineProfileKeyFinding>();
+                // TAGACC-25: scan the RAW keys before deserialising. A retired setting
+                // (SeqScheme, SeqPadWidth, SeqIncludeZone, DefaultZone, DefaultLoc) or a
+                // misspelt one binds to nothing, and Newtonsoft drops it without a word —
+                // so each one is named here, with its replacement, and the rest still load.
+                if (data.TryGetValue("DISCIPLINE_PROFILES", out object rawProfilesObj)
+                    && rawProfilesObj is JObject rawProfiles)
+                {
+                    foreach (var rawProfile in rawProfiles.Properties())
+                    {
+                        if (!(rawProfile.Value is JObject rawFields)) continue;
+                        foreach (var finding in DisciplineProfileKeys.Inspect(
+                                     rawProfile.Name, rawFields.Properties().Select(f => f.Name)))
+                        {
+                            DisciplineProfileKeyFindings.Add(finding);
+                            StingLog.Warn("TagConfig: " + finding.Message);
+                        }
+                    }
+                }
                 var profilesDict = TryDeserialize<Dictionary<string, DisciplineProfile>>(data, "DISCIPLINE_PROFILES");
                 if (profilesDict != null)
                 {
@@ -959,6 +1025,8 @@ namespace StingTools.Core
                             if (string.IsNullOrEmpty(p.DefaultDisc))
                                 p.DefaultDisc = kvp.Key; // Use the dictionary key as DefaultDisc if not explicitly set
                             DisciplineProfiles[kvp.Key] = p;
+                            if (p.CollisionMode.HasValue)
+                                StingLog.Info($"TagConfig: DISCIPLINE_PROFILES.{kvp.Key}.CollisionMode = {p.CollisionMode.Value}");
                         }
                     }
                     if (DisciplineProfiles.Count > 0)
@@ -1015,7 +1083,8 @@ namespace StingTools.Core
                     if (ResolveBatchSize > 5000) ResolveBatchSize = 5000;
                 }
 
-                // DEFAULT_COLLISION_MODE: controls TagAndCombineCommand and StingAutoTagger bulk path.
+                // DEFAULT_COLLISION_MODE: the project-wide default for TagAndCombineCommand, read
+                // through ResolveCollisionMode so DISCIPLINE_PROFILES can override it per DISC.
                 // AutoTagCommand always shows its own dialog and ignores this setting.
                 DefaultCollisionMode = TagCollisionMode.AutoIncrement;
                 if (data.TryGetValue("DEFAULT_COLLISION_MODE", out object dcmObj))
@@ -1325,6 +1394,7 @@ namespace StingTools.Core
             CategoryForceSys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             CategoryVisualPolicy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             DisciplineProfiles = new Dictionary<string, DisciplineProfile>(StringComparer.OrdinalIgnoreCase);
+            DisciplineProfileKeyFindings = new List<DisciplineProfileKeyFinding>();
             LocPatterns = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
             {
                 { "BLD1", new List<string> { "building 1", "main building", "block a", "primary" } },
@@ -1559,9 +1629,9 @@ namespace StingTools.Core
                     ["ZONE_CODES"] = ZoneCodes,
                     ["TAG_FORMAT"] = new Dictionary<string, object>
                     {
-                        ["separator"] = Separator,
-                        ["num_pad"] = NumPad,
-                        ["segment_order"] = SegmentOrder
+                        [StingTools.Tags.TagFormatConfig.SeparatorKey] = Separator,
+                        [StingTools.Tags.TagFormatConfig.NumPadKey] = NumPad,
+                        [StingTools.Tags.TagFormatConfig.SegmentOrderKey] = SegmentOrder
                     },
                     ["TAG_PREFIX"] = TagPrefix,
                     ["TAG_SUFFIX"] = TagSuffix,
@@ -1589,12 +1659,32 @@ namespace StingTools.Core
                 data["SEQ_LOCK_MODE"] = SeqLockMode;
                 data["AUTO_CORRECT_STATUS_FROM_PHASE"] = AutoCorrectStatusFromPhase;
 
-                string json = JsonConvert.SerializeObject(data, Formatting.Indented);
                 string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
-                File.WriteAllText(path, json);
-                StingLog.Info($"TagConfig saved to {path}");
+
+                // TAGACC-19: the file is shared with SEQ_*, folder-layout, COST_* and other
+                // keys read through GetConfigValue. Overwrite only the keys above; keep the rest.
+                string existing = File.Exists(path) ? File.ReadAllText(path) : null;
+                string json;
+                int preserved;
+                try
+                {
+                    json = ConfigFileMerge.Merge(existing, data, out preserved);
+                }
+                catch (JsonException jex)
+                {
+                    // A file we cannot read is kept, not overwritten.
+                    StingLog.Error($"TagConfig save refused: {path} is not valid JSON ({jex.Message}). " +
+                                   "Fix or move the file, then save again.", jex);
+                    return false;
+                }
+
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, path, true);
+                lock (_cfgCacheLock) { _cfgCached = null; _cfgCachedPath = null; _cfgCachedMTicks = 0; }
+                StingLog.Info($"TagConfig saved to {path} ({data.Count} tag keys written, {preserved} other keys kept)");
                 return true;
             }
             catch (Exception ex)
@@ -3645,8 +3735,9 @@ namespace StingTools.Core
                 FamilyInstance fi2 = el as FamilyInstance;
                 if (fi2?.MEPModel?.ConnectorManager == null) return null;
 
-                Domain preferred = PreferredConnectorDomain(categoryName);
-                string inDomain = null, nonAuxiliary = null, first = null;
+                // The decision is SysConnectorChoice.Choose (Revit-free, tested — TAGACC-20);
+                // this loop only reads the connectors, in order.
+                var services = new List<ConnectorService>();
                 foreach (Connector conn in fi2.MEPModel.ConnectorManager.Connectors)
                 {
                     if (conn?.MEPSystem == null) continue;
@@ -3659,46 +3750,26 @@ namespace StingTools.Core
                     bool primary = false;
                     try { primary = conn.GetMEPConnectorInfo()?.IsPrimary == true; }
                     catch (Exception ciEx) { StingLog.WarnRateLimited("SysConnectorInfo", $"Connector info unreadable on {el.Id}: {ciEx.Message}"); }
-                    if (primary) return mapped;
+                    if (primary) return mapped;   // nothing later can outrank it
 
                     Domain d = Domain.DomainUndefined;
                     try { d = conn.Domain; } catch (Exception dEx) { StingLog.WarnRateLimited("SysConnectorDomain", $"Connector domain unreadable on {el.Id}: {dEx.Message}"); }
-                    if (inDomain == null && preferred != Domain.DomainUndefined && d == preferred) inDomain = mapped;
-                    if (nonAuxiliary == null && !AuxiliaryServices.Contains(mapped)) nonAuxiliary = mapped;
-                    if (first == null) first = mapped;
+                    services.Add(new ConnectorService(mapped, false, ToServiceDomain(d)));
                 }
-                return inDomain ?? nonAuxiliary ?? first;
+                return SysConnectorChoice.Choose(services, SysConnectorChoice.PreferredDomain(categoryName));
             }
             catch (Exception ex) { StingLog.Warn($"SYS detection from connector failed: {ex.Message}"); }
             return null;
         }
 
-        /// <summary>Services that are a connection TO equipment rather than what it is for.</summary>
-        private static readonly HashSet<string> AuxiliaryServices =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "GAS", "FOL", "CON", "DRN", "CND" };
-
-        private static Domain PreferredConnectorDomain(string categoryName)
+        private static ServiceDomain ToServiceDomain(Domain d)
         {
-            switch (categoryName ?? "")
+            switch (d)
             {
-                case "Mechanical Equipment":
-                case "Air Terminals":
-                case "Duct Accessories":
-                case "Duct Fittings":
-                    return Domain.DomainHvac;
-                case "Plumbing Fixtures":
-                case "Plumbing Equipment":
-                case "Pipe Accessories":
-                case "Pipe Fittings":
-                case "Sprinklers":
-                    return Domain.DomainPiping;
-                case "Electrical Equipment":
-                case "Electrical Fixtures":
-                case "Lighting Fixtures":
-                case "Lighting Devices":
-                    return Domain.DomainElectrical;
-                default:
-                    return Domain.DomainUndefined;
+                case Domain.DomainHvac: return ServiceDomain.Hvac;
+                case Domain.DomainPiping: return ServiceDomain.Piping;
+                case Domain.DomainElectrical: return ServiceDomain.Electrical;
+                default: return ServiceDomain.Undefined;
             }
         }
 
@@ -3710,21 +3781,17 @@ namespace StingTools.Core
         /// </summary>
         private static string RefineHydronic(string code, string sourceText, Document doc, ElementId systemTypeId)
         {
-            if (!string.Equals(code, "HWS", StringComparison.OrdinalIgnoreCase)) return code;
-            if (string.IsNullOrEmpty(sourceText)
-                || sourceText.IndexOf("HYDRONIC", StringComparison.OrdinalIgnoreCase) < 0) return code;
+            // Only an HWS read from the word HYDRONIC is in question; skip the API read otherwise.
+            if (SysConnectorChoice.RefineHydronic(code, sourceText, SysConnectorChoice.ChilledWaterMaxKelvin) == code) return code;
+            double? kelvin = null;
             try
             {
-                if (doc == null || systemTypeId == null || systemTypeId == ElementId.InvalidElementId) return code;
-                if (doc.GetElement(systemTypeId) is Autodesk.Revit.DB.Plumbing.PipingSystemType pst)
-                {
-                    // FluidTemperature is in Revit internal units (kelvin).
-                    double kelvin = pst.FluidTemperature;
-                    if (kelvin > 0 && kelvin <= 288.15) return "CHW";
-                }
+                if (doc != null && systemTypeId != null && systemTypeId != ElementId.InvalidElementId
+                    && doc.GetElement(systemTypeId) is Autodesk.Revit.DB.Plumbing.PipingSystemType pst)
+                    kelvin = pst.FluidTemperature;   // Revit internal units: kelvin
             }
             catch (Exception ex) { StingLog.WarnRateLimited("RefineHydronic", $"Hydronic temperature check: {ex.Message}"); }
-            return code;
+            return SysConnectorChoice.RefineHydronic(code, sourceText, kelvin);
         }
 
         /// <summary>Layer 2: Read RBS_DUCT_SYSTEM_TYPE or RBS_PIPING_SYSTEM_TYPE parameter.</summary>
