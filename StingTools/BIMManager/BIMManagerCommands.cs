@@ -708,6 +708,7 @@ namespace StingTools.BIMManager
                 case "documents.json":          return CoordStores.Register(doc) ?? LegacyBimManagerPath(doc, fileName);
                 case "transmittals.json":       return CoordStores.Transmittals(doc) ?? LegacyBimManagerPath(doc, fileName);
                 case "revisions.json":          return CoordStores.Revisions(doc) ?? LegacyBimManagerPath(doc, fileName);
+                case "project_bep.json":        return CoordStores.Bep(doc) ?? LegacyBimManagerPath(doc, fileName); // same file CoordStores.Bep readers use
             }
             string dir = GetBIMManagerDir(doc);
             return string.IsNullOrEmpty(dir) ? null : Path.Combine(dir, fileName);

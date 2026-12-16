@@ -332,7 +332,7 @@ recorded in ROADMAP were worked rather than left open. Three parallel worktree b
 | DSCH-16 | `MAT_COST_UNIT_OF_MEASURE` added to both material libraries (723/815, 343/464 filled); a library rate in a different unit is refused, not priced. |
 | DSCH-17 | One BEP path (`CoordStores.Bep`); the corporate file is never overwritten; Man 01 and the readiness item read the project's BEP. |
 | DSCH-18 | Tag placement default read; family library source configurable; IFC pset reader binds both spellings; monthly climate latitude from the design-day site. |
-| DSCH-19 | KUT's `project_config.json` ships beside the model; `*/_BIM_COORD/project_config.json` is now a registry-forbidden path. |
+| DSCH-19 | KUT's `project_config.json` stays in `_BIM_COORD/` (main's `ProjectConfigLocator` now reads that overlay); the registry forbids a template-root `project-templates/*/project_config.json`, which would shadow it. (First resolution moved it beside the model; revised when merging main.) |
 | DSCH-20 | Brand fonts read. |
 | DSCH-21 | ArchiCAD mappings target existing parameters; the GUID row removed. |
 | DSCH-22 | `Core/Routing/SeparationGeometry` (Revit-free, 9 tests): a crossing is two horizontal runs, perpendicular in plan, whose plan segments intersect; only then do crossing rules govern. Drops are never crossings, so the reverted attempt's failure cannot recur. |

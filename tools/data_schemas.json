@@ -59,7 +59,7 @@
     "StingTools/Data/TagFamilies/_master": "Master tag family placeholder; binary."
   },
   "forbidden": {
-    "*/_BIM_COORD/project_config.json": "every project_config.json reader looks BESIDE THE .rvt (then the plugin data folder), never in _BIM_COORD/; a copy there is never applied. Ship it at the template's root (DSCH-19)."
+    "project-templates/KUT/project_config.json": "ProjectConfigLocator reads <rvtDir>/project_config.json FIRST and a _BIM_COORD/project_config.json overlay second; a copy at a template root is the shadowing kind and the overlay it hides is never applied. Ship the owner pack's copy in _BIM_COORD/ only (DSCH-19, revised after ProjectConfigLocator landed)."
   },
   "schemas": {
     "GUIDES/kibale-project-config/spatial_codes.json": {
@@ -11517,7 +11517,7 @@
       "format": "json",
       "reason": "Strict JSON (no duplicate keys). No POCO-derived key schema yet."
     },
-    "project-templates/KUT/project_config.json": {
+    "project-templates/KUT/_BIM_COORD/project_config.json": {
       "format": "json",
       "reason": "Strict JSON (no duplicate keys). No POCO-derived key schema yet."
     },

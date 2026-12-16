@@ -112,8 +112,9 @@ namespace StingTools.Core
             var items = new List<DeliverableItem>();
 
             // DD1 — Brief/concept
-            items.Add(new DeliverableItem { Name = "BIM Execution Plan", Milestone = "DD1", CommandTag = "GenerateBEP",
-                Status = File.Exists(CoordStores.Bep(doc) ?? "") ? "Complete" : "NotStarted", CompletionPct = 100 });
+            items.Add(new DeliverableItem { Name = "BIM Execution Plan", Milestone = "DD1", CommandTag = "CreateBEP",
+                Status = File.Exists(CoordStores.Bep(doc) ?? "") ? "Complete" : "NotStarted",
+                CompletionPct = File.Exists(CoordStores.Bep(doc) ?? "") ? 100 : 0 });
 
             // DD2 — Design development
             items.Add(new DeliverableItem { Name = "Model Health Report", Milestone = "DD2", CommandTag = "ModelHealthDashboard" });
