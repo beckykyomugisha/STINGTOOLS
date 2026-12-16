@@ -26825,3 +26825,12 @@ Gate OK (100 assertions); overlay `--check` current; 37 KUT tests pass. Not run 
   them by the first). The legacy-name test was confirmed to fail with the alias folding removed.
 
 Build 0/0; Tags.Tests 5,639; `run_ci_gates.py --quick` 36/36.
+
+#### Smoke test for the tag library (2026-09-29)
+
+- `docs/TAG_TEST_PROTOCOL.md` gains section L (L1–L7): first load, the already-present
+  prompt, an update that must keep project tag styles, Repair Lib on the committed library,
+  Promote Library's record and retire step with a read-only check that authoring stays
+  local, the shared-drift report, and the downgrade warning. Each names the button, where
+  it is, and the numbers to record. Results table rows and ROADMAP TAGLIB-3 added.
+- The tester guide (Markdown and Word) lists section L.
