@@ -82,6 +82,11 @@
       "role": "export",
       "reason": "Consumed by 22 Revit schedule(s) declared in MR_SCHEDULES.csv, including \"Asset Register\". A schedule is a real reader; this scan only sees C#."
     },
+    "ASS_MAINTENANCE_FREQUENCY_MONTHS": {
+      "state": "read_only",
+      "role": "input",
+      "reason": "Read by StingTools (planned-maintenance frequency in BIMManagerCommands, WarrantyExpiry, LodVerificationEngine), written by nobody in code and claimed by no schedule, COBie sheet or IFC pset — so the producer is a person filling it in. If that is wrong, it is a missing writer."
+    },
     "ASS_PMT_INV_UNIT_TXT": {
       "state": "read_only",
       "role": "export",

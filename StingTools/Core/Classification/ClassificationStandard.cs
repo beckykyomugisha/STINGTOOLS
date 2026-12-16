@@ -22,7 +22,6 @@ namespace StingTools.Core.Classification
 
     public static class ClassificationStandard
     {
-        public const string FileRel = "_BIM_COORD/sting_classification.json";
 
         private static readonly ConcurrentDictionary<string, ClassStandard> _cache
             = new ConcurrentDictionary<string, ClassStandard>(StringComparer.OrdinalIgnoreCase);
@@ -72,13 +71,10 @@ namespace StingTools.Core.Classification
             try
             {
                 if (doc == null || string.IsNullOrEmpty(doc.PathName)) return ClassStandard.Uniclass;
-                // DSCH round 6: Set() writes through StingPaths (the consolidated
-                // _data/coord folder), but this only read the raw <rvtDir>/_BIM_COORD
-                // path - so a saved choice lasted one session and a consolidated
-                // project always fell back to Uniclass. Read where Set writes first.
+                // The file Set() writes. This read the raw <rvtDir>/_BIM_COORD path while Set wrote
+                // the consolidated coordination folder, so a chosen standard reverted on reopen
+                // (KUT deep review ACC-3). MetaFile still finds a legacy-location file.
                 string path = StingPaths.MetaFile(doc, "_BIM_COORD", "sting_classification.json");
-                if (string.IsNullOrEmpty(path) || !File.Exists(path))
-                    path = Path.Combine(Path.GetDirectoryName(doc.PathName) ?? "", FileRel);
                 if (!File.Exists(path)) return ClassStandard.Uniclass;
                 string raw = (string)JObject.Parse(File.ReadAllText(path))["standard"] ?? "";
                 if (Enum.TryParse<ClassStandard>(raw, true, out var s)) return s;

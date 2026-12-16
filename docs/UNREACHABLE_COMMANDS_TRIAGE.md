@@ -19,19 +19,23 @@ python tools/recount_unreachable_commands.py            # report
 python tools/recount_unreachable_commands.py --check    # CI gate
 ```
 
-## Counts — re-derived 2026-10-02
+## Counts — re-derived 2026-12-16
 
 - **Total IExternalCommand classes**: **1774**
 - **Reached by a dispatch layer**: **1749**
-- **Referenced only from non-dispatch code**: **0**
-- **Named nowhere outside their own file**: **11**
+- **Referenced only from non-dispatch code**: **1**
+- **Named nowhere outside their own file**: **10**
 - **Ambiguous — name declared twice**: **14** (under 7 names)
 
 The four buckets partition all 1774; the script fails if they stop adding up.
 
+**Recount 2026-12-16 (KUT deep review, #1064)**: `AccUploadCommandBase` moved from "named nowhere" to "referenced only from non-dispatch code" because `BIMCoordinationCenter` now calls its static `MarkBundleTransmittalSent` helper. It is an abstract base, not a live command; the two concrete uploaders remain dispatch-reached. Net: 0 to 1 and 11 to 10; total unchanged (1774).
+
 **+1 on 2026-10-02 (DSCH-43)**: `BOQSetRateOutcomeCommand` (`BOQSetRateOutcome`), reached from the BOQ cost panel row menu ("Rate: Nil" / "Rate: Included in…" / "Clear outcome") through its handler case.
 
 **+1 on 2026-10-02 (DSCH-46b)**: `VariationApplyStarRateCommand` (`Variation_ApplyStarRate`), reached from its handler case and `WorkflowEngine.ResolveCommand`; a BOQ Cost Manager button is still to come.
+
+**Recount 2026-12-16 (KUT deep review, #1064)**: `AccUploadCommandBase` moved from "named nowhere" to "referenced only from non-dispatch code" because `BIMCoordinationCenter` now calls its static `MarkBundleTransmittalSent` helper. It is an abstract base, not a live command; the two concrete uploaders remain dispatch-reached. Net: 0 to 1 and 11 to 10; total unchanged.
 
 **+2 on 2026-09-28 (#951 ported)**: `SymbolPreflightCommand` (`Symbols_Preflight`) and the orientation audit (`Symbols_OrientationAudit`), reached from their SETUP → SYMBOLS & DEVICES buttons, handler cases and `WorkflowEngine.ResolveCommand`.
 
