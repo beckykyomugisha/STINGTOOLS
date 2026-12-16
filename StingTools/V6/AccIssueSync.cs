@@ -403,6 +403,7 @@ namespace StingTools.V6
                 "page — the container holds more issues than this read covered, so the set is INCOMPLETE");
         }
 
+        // D1: test-oracle - StingTools.Acc.Tests/AccIssueStatusMapTests.cs
         /// <summary>True only when ACC says the issue is closed — "closed", the one terminal
         /// Issues v1 status. This used to substring-match "closed" / "resolved" /
         /// "not_an_issue" / "void", three of which are not Issues v1 values, and called every
