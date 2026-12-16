@@ -26808,3 +26808,12 @@ Gate OK (100 assertions); overlay `--check` current; 37 KUT tests pass. Not run 
   Playbook called it "the authoritative source" although the issued Document Control Standard
   (`RP-Z-0003`) states that it supersedes it. Its header and both Managing Playbook references now
   point at the Document Control Standard. In the project folder its June `.docx` was retired.
+
+#### Smoke test for the tag library (2026-09-29)
+
+- `docs/TAG_TEST_PROTOCOL.md` gains section L (L1–L7): first load, the already-present
+  prompt, an update that must keep project tag styles, Repair Lib on the committed library,
+  Promote Library's record and retire step with a read-only check that authoring stays
+  local, the shared-drift report, and the downgrade warning. Each names the button, where
+  it is, and the numbers to record. Results table rows and ROADMAP TAGLIB-3 added.
+- The tester guide (Markdown and Word) lists section L.
